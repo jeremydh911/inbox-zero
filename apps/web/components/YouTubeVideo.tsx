@@ -1,29 +1,28 @@
-import YouTube from "react-youtube";
 import { cn } from "@/utils";
 
-export function YouTubeVideo(props: {
+// A plain embed is enough for the marketing pages that still host videos on
+// YouTube. In-app walkthroughs use MuxVideo, which reports playback progress.
+export function YouTubeVideo({
+  videoId,
+  title,
+  className,
+  iframeClassName,
+}: {
   videoId: string;
-  title?: string;
-  iframeClassName?: string;
+  title: string;
   className?: string;
-  opts?: {
-    height?: string;
-    width?: string;
-    playerVars?: {
-      autoplay?: number;
-    };
-  };
+  iframeClassName?: string;
 }) {
   return (
-    <YouTube
-      videoId={props.videoId}
-      title={props.title}
-      className={cn("aspect-video h-full w-full rounded-lg", props.className)}
-      iframeClassName={props.iframeClassName}
-      opts={{
-        ...props.opts,
-        rel: 0,
-      }}
-    />
+    <div className={cn("aspect-video h-full w-full rounded-lg", className)}>
+      <iframe
+        src={`https://www.youtube-nocookie.com/embed/${encodeURIComponent(videoId)}?rel=0`}
+        title={title}
+        className={cn("h-full w-full", iframeClassName)}
+        loading="lazy"
+        allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; web-share"
+        allowFullScreen
+      />
+    </div>
   );
 }

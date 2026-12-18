@@ -1,5 +1,6 @@
 "use client";
 
+import { Plural, Trans, useLingui } from "@lingui/react/macro";
 import Link from "next/link";
 import { Fragment, useMemo } from "react";
 import { useQueryState } from "nuqs";
@@ -39,8 +40,8 @@ import {
 import { toastError, toastSuccess } from "@/components/Toast";
 import { Button } from "@/components/ui/button";
 import {
-  addToArchiveSenderQueue,
   useArchiveSenderStatus,
+  useArchiveSenderQueueActions,
 } from "@/store/archive-sender-queue";
 import { getEmailUrl, getGmailSearchUrl } from "@/utils/url";
 import { MessageText } from "@/components/Typography";
@@ -60,6 +61,7 @@ const COLUMNS = 4;
 
 type EmailGroup = {
   address: string;
+  name?: string | null;
   category: CategoryWithRules | null;
   meta?: { width?: string };
 };
@@ -71,17 +73,18 @@ export function GroupedTable({
   emailGroups: EmailGroup[];
   categories: CategoryWithRules[];
 }) {
+  const { t } = useLingui();
   const { emailAccountId, userEmail } = useAccount();
+  const { queueArchiveSenders } = useArchiveSenderQueueActions(emailAccountId);
 
-  const categoryMap = useMemo(() => {
-    return categories.reduce<Record<string, CategoryWithRules>>(
-      (acc, category) => {
+  const categoryMap = useMemo(
+    () =>
+      categories.reduce<Record<string, CategoryWithRules>>((acc, category) => {
         acc[category.name] = category;
         return acc;
-      },
-      {},
-    );
-  }, [categories]);
+      }, {}),
+    [categories],
+  );
 
   const groupedEmails = useMemo(() => {
     const grouped = groupBy(
@@ -109,8 +112,8 @@ export function GroupedTable({
     () => [
       {
         id: "expander",
-        cell: ({ row }) => {
-          return row.getCanExpand() ? (
+        cell: ({ row }) =>
+          row.getCanExpand() ? (
             <button
               type="button"
               onClick={row.getToggleExpandedHandler()}
@@ -123,8 +126,7 @@ export function GroupedTable({
                 )}
               />
             </button>
-          ) : null;
-        },
+          ) : null,
         meta: { size: "20px" },
       },
       {
@@ -146,9 +148,12 @@ export function GroupedTable({
       },
       {
         accessorKey: "preview",
-        cell: ({ row }) => {
-          return <ArchiveStatusCell sender={row.original.address} />;
-        },
+        cell: ({ row }) => (
+          <ArchiveStatusCell
+            emailAccountId={emailAccountId}
+            sender={row.original.address}
+          />
+        ),
       },
       {
         accessorKey: "date",
@@ -164,12 +169,12 @@ export function GroupedTable({
               if (result?.serverError) {
                 toastError({ description: result.serverError });
               } else {
-                toastSuccess({ description: "Category changed" });
+                toastSuccess({ description: t`Category changed` });
               }
             }}
           >
             <SelectTrigger className="w-[180px]">
-              <SelectValue placeholder="Select category" />
+              <SelectValue placeholder={t`Select category`} />
             </SelectTrigger>
             <SelectContent>
               {categories.map((category) => (
@@ -182,7 +187,7 @@ export function GroupedTable({
         ),
       },
     ],
-    [categories, userEmail, emailAccountId],
+    [categories, userEmail, emailAccountId, t],
   );
 
   const table = useReactTable({
@@ -204,12 +209,9 @@ export function GroupedTable({
             const isCategoryExpanded = expanded?.includes(categoryName);
 
             const onArchiveAll = async () => {
-              for (const sender of senders) {
-                await addToArchiveSenderQueue({
-                  sender: sender.address,
-                  emailAccountId,
-                });
-              }
+              await queueArchiveSenders({
+                senders: senders.map((sender) => sender.address),
+              });
             };
 
             const onEditCategory = () => {
@@ -218,7 +220,7 @@ export function GroupedTable({
 
             const onRemoveAllFromCategory = async () => {
               const yes = confirm(
-                "This will remove all emails from this category. You can re-categorize them later. Do you want to continue?",
+                t`This will remove all emails from this category. You can re-categorize them later. Do you want to continue?`,
               );
               if (!yes) return;
               const result = await removeAllFromCategoryAction(emailAccountId, {
@@ -229,7 +231,7 @@ export function GroupedTable({
                 toastError({ description: result.serverError });
               } else {
                 toastSuccess({
-                  description: "All emails removed from category",
+                  description: t`All emails removed from category`,
                 });
               }
             };
@@ -299,8 +301,8 @@ export function SendersTable({
     () => [
       {
         id: "expander",
-        cell: ({ row }) => {
-          return row.getCanExpand() ? (
+        cell: ({ row }) =>
+          row.getCanExpand() ? (
             <button
               type="button"
               onClick={row.getToggleExpandedHandler()}
@@ -313,8 +315,7 @@ export function SendersTable({
                 )}
               />
             </button>
-          ) : null;
-        },
+          ) : null,
         meta: { size: "20px" },
       },
       {
@@ -323,6 +324,7 @@ export function SendersTable({
           <div className="flex items-center justify-between">
             <EmailCell
               emailAddress={row.original.address}
+              name={row.original.name}
               className="flex gap-2"
             />
           </div>
@@ -333,16 +335,14 @@ export function SendersTable({
       },
       {
         accessorKey: "category",
-        cell: ({ row }) => {
-          return (
-            <CategorySelect
-              emailAccountId={emailAccountId}
-              sender={row.original.address}
-              senderCategory={row.original.category}
-              categories={categories}
-            />
-          );
-        },
+        cell: ({ row }) => (
+          <CategorySelect
+            emailAccountId={emailAccountId}
+            sender={row.original.address}
+            senderCategory={row.original.category}
+            categories={categories}
+          />
+        ),
       },
     ],
     [categories, emailAccountId],
@@ -405,24 +405,26 @@ function GroupRow({
           <DropdownMenuTrigger asChild>
             <Button variant="ghost" size="xs">
               <MoreVerticalIcon className="size-4" />
-              <span className="sr-only">More</span>
+              <span className="sr-only">
+                <Trans>More</Trans>
+              </span>
             </Button>
           </DropdownMenuTrigger>
           <DropdownMenuContent align="end">
             <DropdownMenuItem onClick={onEditCategory}>
               <PencilIcon className="mr-2 size-4" />
-              Edit
+              <Trans>Edit</Trans>
             </DropdownMenuItem>
             <DropdownMenuItem onClick={onRemoveAllFromCategory}>
               <BookmarkXIcon className="mr-2 size-4" />
-              Remove All From Category
+              <Trans>Remove All From Category</Trans>
             </DropdownMenuItem>
           </DropdownMenuContent>
         </DropdownMenu>
 
         <Button variant="outline" size="xs" onClick={onArchiveAll}>
           <ArchiveIcon className="mr-2 size-4" />
-          Archive all
+          <Trans>Archive all</Trans>
         </Button>
       </TableCell>
     </TableRow>
@@ -442,7 +444,9 @@ function SenderRows({
     return (
       <TableRow>
         <TableCell colSpan={COLUMNS}>
-          <MessageText>This category is empty</MessageText>
+          <MessageText>
+            <Trans>This category is empty</Trans>
+          </MessageText>
         </TableCell>
       </TableRow>
     );
@@ -460,7 +464,9 @@ function SenderRows({
             <TableCell
               key={cell.id}
               style={{
-                width: (cell.column.columnDef.meta as any)?.size || "auto",
+                width:
+                  (cell.column.columnDef.meta as { size?: string } | undefined)
+                    ?.size || "auto",
               }}
               className="py-1"
             >
@@ -483,6 +489,7 @@ function ExpandedRows({
   sender: string;
   userEmail: string;
 }) {
+  const { i18n } = useLingui();
   const { provider } = useAccount();
 
   const { data, isLoading, error } = useThreads({
@@ -504,7 +511,9 @@ function ExpandedRows({
   if (error) {
     return (
       <TableRow>
-        <TableCell colSpan={COLUMNS}>Error loading emails</TableCell>
+        <TableCell colSpan={COLUMNS}>
+          <Trans>Error loading emails</Trans>
+        </TableCell>
       </TableRow>
     );
   }
@@ -512,7 +521,9 @@ function ExpandedRows({
   if (!data?.threads.length) {
     return (
       <TableRow>
-        <TableCell colSpan={COLUMNS}>No emails found</TableCell>
+        <TableCell colSpan={COLUMNS}>
+          <Trans>No emails found</Trans>
+        </TableCell>
       </TableRow>
     );
   }
@@ -542,7 +553,7 @@ function ExpandedRows({
               {decodeSnippet(thread.messages[0].snippet)}
             </TableCell>
             <TableCell className="text-nowrap py-3">
-              {formatShortDate(new Date(date))}
+              {formatShortDate(new Date(date), { locale: i18n.locale })}
             </TableCell>
           </TableRow>
         );
@@ -551,28 +562,51 @@ function ExpandedRows({
   );
 }
 
-function ArchiveStatusCell({ sender }: { sender: string }) {
-  const status = useArchiveSenderStatus(sender);
+function ArchiveStatusCell({
+  emailAccountId,
+  sender,
+}: {
+  emailAccountId: string;
+  sender: string;
+}) {
+  const { t } = useLingui();
+  const status = useArchiveSenderStatus(emailAccountId, sender);
 
   switch (status?.status) {
-    case "completed":
-      if (status.threadsTotal) {
-        return (
-          <span className="text-green-500">
-            Archived {status.threadsTotal} emails!
-          </span>
-        );
-      }
-      return <span className="text-muted-foreground">Archived</span>;
+    case "pending":
+      return (
+        <span className="text-muted-foreground">
+          <Trans>Queued</Trans>
+        </span>
+      );
     case "processing":
       return (
         <span className="text-blue-500">
-          Archiving... {status.threadsTotal - status.threadIds.length} /{" "}
-          {status.threadsTotal}
+          {status.threadsTotal
+            ? `${status.threadsTotal - status.threadIds.length} / ${status.threadsTotal}`
+            : t`Archiving...`}
         </span>
       );
-    case "pending":
-      return <span className="text-muted-foreground">Pending...</span>;
+    case "completed":
+      return (
+        <span className="text-muted-foreground">
+          {status.threadsTotal ? (
+            <Plural
+              value={status.threadsTotal}
+              one="Archived #"
+              other="Archived #"
+            />
+          ) : (
+            <Trans>Archived</Trans>
+          )}
+        </span>
+      );
+    case "failed":
+      return (
+        <span className="text-red-500">
+          <Trans>Failed</Trans>
+        </span>
+      );
     default:
       return null;
   }

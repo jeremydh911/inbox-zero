@@ -1,8 +1,10 @@
-import { stepCountIs, type ToolSet } from "ai";
+import { isStepCount, type ToolSet } from "ai";
 import { createGenerateText } from "@/utils/llms";
 import type { EmailAccountWithAI } from "@/utils/llms/types";
 import { createMcpToolsForAgent } from "@/utils/ai/mcp/mcp-tools";
-import { getModel } from "@/utils/llms/model";
+import { createDocsTools } from "@/utils/ai/mcp/docs-tools";
+import prisma from "@/utils/prisma";
+import { getModelForUseCase, LlmUseCase } from "@/utils/llms/use-cases";
 import type { EmailForLLM } from "@/utils/types";
 import { getEmailListPrompt, getUserInfoPrompt } from "@/utils/ai/helpers";
 import { createScopedLogger } from "@/utils/logger";
@@ -55,21 +57,25 @@ The last emails in the thread are:
 ${getEmailListPrompt({ messages, messageMaxLength: 1000, maxMessages: 5 })}
 </thread>`;
 
-  const modelOptions = getModel(emailAccount.user, "economy");
+  const modelOptions = getModelForUseCase(
+    emailAccount.user,
+    LlmUseCase.McpAgent,
+  );
 
   const generateText = createGenerateText({
     emailAccount,
     label: "MCP Agent",
     modelOptions,
+    promptHardening: { trust: "untrusted", level: "full" },
   });
 
   const result = await generateText({
     ...modelOptions,
     tools: mcpTools,
-    system,
+    instructions: system,
     prompt,
-    stopWhen: stepCountIs(10),
-    onStepFinish: async ({ text, toolCalls }) => {
+    stopWhen: isStepCount(10),
+    onStepEnd: async ({ text, toolCalls }) => {
       logger.trace("Step finished", { text, toolCalls });
     },
   });
@@ -112,13 +118,23 @@ export async function mcpAgent(
 
   if (!messages || messages.length === 0) return null;
 
-  const { tools, cleanup } = await createMcpToolsForAgent(emailAccount.id);
-  const hasTools = Object.keys(tools).length > 0;
-
-  if (!hasTools) return null;
+  const docsSettings = await prisma.emailAccount.findUnique({
+    where: { id: emailAccount.id },
+    select: { draftDocsUrls: true },
+  });
+  const docsTools = createDocsTools(
+    docsSettings?.draftDocsUrls ?? [],
+    logger.with({ emailAccountId: emailAccount.id }),
+  );
+  const { tools: mcpTools, cleanup } = await createMcpToolsForAgent(
+    emailAccount.id,
+    { reservedToolNames: Object.keys(docsTools) },
+  );
+  const tools: ToolSet = { ...(mcpTools as ToolSet), ...docsTools };
 
   try {
-    return await runMcpAgent(options, tools as ToolSet);
+    if (Object.keys(tools).length === 0) return null;
+    return await runMcpAgent(options, tools);
   } finally {
     await cleanup();
   }

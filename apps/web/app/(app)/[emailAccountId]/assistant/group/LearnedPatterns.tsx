@@ -2,7 +2,7 @@
 
 import { useState } from "react";
 import { useAction } from "next-safe-action/hooks";
-import { BrainIcon } from "lucide-react";
+import { Trans, useLingui } from "@lingui/react/macro";
 import { ViewLearnedPatterns } from "@/app/(app)/[emailAccountId]/assistant/group/ViewLearnedPatterns";
 import {
   Dialog,
@@ -16,18 +16,22 @@ import { Button } from "@/components/ui/button";
 import { createGroupAction } from "@/utils/actions/group";
 import { useAccount } from "@/providers/EmailAccountProvider";
 import { toastError } from "@/components/Toast";
+import { getActionErrorMessage } from "@/utils/error";
 import { Skeleton } from "@/components/ui/skeleton";
 
 export function LearnedPatternsDialog({
   ruleId,
   groupId,
   disabled,
+  label,
 }: {
   ruleId: string;
   groupId: string | null;
   disabled?: boolean;
+  label?: string;
 }) {
   const { emailAccountId } = useAccount();
+  const { t } = useLingui();
 
   const [learnedPatternGroupId, setLearnedPatternGroupId] = useState<
     string | null
@@ -41,13 +45,13 @@ export function LearnedPatternsDialog({
           setLearnedPatternGroupId(data.data.groupId);
         } else {
           toastError({
-            description: "There was an error setting up learned patterns.",
+            description: t`There was an error setting up learned patterns.`,
           });
         }
       },
       onError: (error) => {
         toastError({
-          description: error.error.serverError || "Unknown error",
+          description: getActionErrorMessage(error.error),
         });
       },
     },
@@ -59,7 +63,6 @@ export function LearnedPatternsDialog({
         <Button
           variant="outline"
           size="sm"
-          Icon={BrainIcon}
           disabled={disabled}
           onClick={async () => {
             if (!ruleId) return;
@@ -69,27 +72,33 @@ export function LearnedPatternsDialog({
             execute({ ruleId });
           }}
         >
-          View learned patterns
+          {label ?? t`View learned patterns`}
         </Button>
       </DialogTrigger>
 
-      <DialogContent>
+      <DialogContent className="max-w-2xl grid-rows-[auto_minmax(0,1fr)] overflow-hidden">
         <DialogHeader>
-          <DialogTitle>Learned Patterns</DialogTitle>
+          <DialogTitle>
+            <Trans>Learned patterns</Trans>
+          </DialogTitle>
           <DialogDescription>
-            Learned patterns are patterns that the AI has learned from your
-            email history. When a learned pattern is matched other rules
-            conditions are skipped and this rule is automatically selected.
+            <Trans>
+              Learned patterns are patterns that the AI has learned from your
+              email history. When a learned pattern is matched other rules
+              conditions are skipped and this rule is automatically selected.
+            </Trans>
           </DialogDescription>
         </DialogHeader>
 
-        {isExecuting ? (
-          <Skeleton className="h-40 w-full" />
-        ) : (
-          learnedPatternGroupId && (
-            <ViewLearnedPatterns groupId={learnedPatternGroupId} />
-          )
-        )}
+        <div className="min-w-0 overflow-y-auto">
+          {isExecuting ? (
+            <Skeleton className="h-40 w-full" />
+          ) : (
+            learnedPatternGroupId && (
+              <ViewLearnedPatterns groupId={learnedPatternGroupId} />
+            )
+          )}
+        </div>
       </DialogContent>
     </Dialog>
   );

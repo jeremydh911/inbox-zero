@@ -1,38 +1,48 @@
 "use client";
 
+import { Trans, useLingui } from "@lingui/react/macro";
 import { useState } from "react";
-import { Card, CardContent } from "@/components/ui/card";
+import type { ReactNode } from "react";
 import { Button } from "@/components/ui/button";
 import { toastError } from "@/components/Toast";
 import Image from "next/image";
-import { TypographyP } from "@/components/Typography";
+import { MutedText } from "@/components/Typography";
 import { getAccountLinkingUrl } from "@/utils/account-linking";
+import { isGoogleProvider } from "@/utils/email/provider-types";
+import { redirectToSafeUrl } from "@/utils/redirect";
 
-export function AddAccount() {
+export function AddAccount({ helperText }: { helperText: ReactNode }) {
   const [isLoadingGoogle, setIsLoadingGoogle] = useState(false);
   const [isLoadingMicrosoft, setIsLoadingMicrosoft] = useState(false);
+  const { t } = useLingui();
 
   const handleAddAccount = async (provider: "google" | "microsoft") => {
-    const setLoading =
-      provider === "google" ? setIsLoadingGoogle : setIsLoadingMicrosoft;
+    const setLoading = isGoogleProvider(provider)
+      ? setIsLoadingGoogle
+      : setIsLoadingMicrosoft;
     setLoading(true);
 
     try {
       const url = await getAccountLinkingUrl(provider);
-      window.location.href = url;
+      redirectToSafeUrl(url, { allowExternal: true });
     } catch (error) {
       console.error(`Error initiating ${provider} link:`, error);
       toastError({
-        title: `Error initiating ${provider === "google" ? "Google" : "Microsoft"} link`,
-        description: "Please try again or contact support",
+        title: isGoogleProvider(provider)
+          ? t`Error initiating Google link`
+          : t`Error initiating Microsoft link`,
+        description:
+          error instanceof Error
+            ? error.message
+            : t`Please try again or contact support`,
       });
       setLoading(false);
     }
   };
 
   return (
-    <Card className="flex items-center justify-center">
-      <CardContent className="flex flex-col items-center gap-4 p-6">
+    <div className="flex flex-col items-center justify-center gap-3 min-h-[90px]">
+      <div className="flex items-center gap-2">
         <Button
           variant="outline"
           className="w-full"
@@ -47,7 +57,9 @@ export function AddAccount() {
             height={24}
             unoptimized
           />
-          <span className="ml-2">Add Google Account</span>
+          <span className="ml-2">
+            <Trans>Add Google</Trans>
+          </span>
         </Button>
         <Button
           variant="outline"
@@ -63,13 +75,13 @@ export function AddAccount() {
             height={24}
             unoptimized
           />
-          <span className="ml-2">Add Microsoft Account</span>
+          <span className="ml-2">
+            <Trans>Add Microsoft</Trans>
+          </span>
         </Button>
+      </div>
 
-        <TypographyP className="text-sm text-muted-foreground">
-          You will be billed for each account.
-        </TypographyP>
-      </CardContent>
-    </Card>
+      <MutedText>{helperText}</MutedText>
+    </div>
   );
 }

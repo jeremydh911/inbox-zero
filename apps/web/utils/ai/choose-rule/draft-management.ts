@@ -1,13 +1,26 @@
 import prisma from "@/utils/prisma";
-import { ActionType } from "@/generated/prisma/enums";
+import { ActionType, DraftEmailStatus } from "@/generated/prisma/enums";
 import type { ExecutedRule } from "@/generated/prisma/client";
 import type { Logger } from "@/utils/logger";
 import type { EmailProvider } from "@/utils/email/types";
 import { convertEmailHtmlToText } from "@/utils/mail";
 import type { ParsedMessage } from "@/utils/types";
+import { stripQuotedHtmlContent } from "@/utils/email/parse-message-reply";
+import { renderReplyBodyHtml } from "@/utils/email/reply-body-html";
+
+export type PreviousDraftHandlingResult =
+  | {
+      shouldCreateDraft: true;
+    }
+  | {
+      shouldCreateDraft: false;
+      existingDraftId: string;
+      reason: "modified" | "missing_original_content" | "missing_content";
+    };
 
 /**
  * Handles finding and potentially deleting a previous AI-generated draft for a thread.
+ * Returns whether the caller should create a replacement draft.
  */
 export async function handlePreviousDraftDeletion({
   client,
@@ -17,7 +30,7 @@ export async function handlePreviousDraftDeletion({
   client: EmailProvider;
   executedRule: Pick<ExecutedRule, "id" | "threadId" | "emailAccountId">;
   logger: Logger;
-}) {
+}): Promise<PreviousDraftHandlingResult> {
   try {
     // Find the most recent previous executed action of type DRAFT_EMAIL for this thread
     const previousDraftAction = await prisma.executedAction.findFirst({
@@ -43,7 +56,7 @@ export async function handlePreviousDraftDeletion({
 
     if (!previousDraftAction?.draftId) {
       logger.info("No previous draft found for this thread to delete");
-      return;
+      return { shouldCreateDraft: true };
     }
 
     logger.info("Found previous draft", {
@@ -54,41 +67,77 @@ export async function handlePreviousDraftDeletion({
       previousDraftAction.draftId,
     );
 
-    if (!currentDraftDetails?.textPlain) {
-      logger.warn(
-        "Could not fetch current draft details or content, skipping deletion.",
-        { previousDraftId: previousDraftAction.draftId },
-      );
-      return;
+    if (!currentDraftDetails) {
+      logger.warn("Previous draft not found, continuing draft creation.", {
+        previousDraftId: previousDraftAction.draftId,
+      });
+      return { shouldCreateDraft: true };
     }
 
-    const isUnmodified =
-      !previousDraftAction.content ||
+    if (!currentDraftDetails.textPlain && !currentDraftDetails.textHtml) {
+      logger.warn(
+        "Previous draft content is unavailable, skipping replacement draft creation.",
+        { previousDraftId: previousDraftAction.draftId },
+      );
+      return {
+        shouldCreateDraft: false,
+        existingDraftId: previousDraftAction.draftId,
+        reason: "missing_content",
+      };
+    }
+
+    if (previousDraftAction.content === null) {
+      logger.info(
+        "Previous draft content missing, skipping replacement draft creation.",
+      );
+      return {
+        shouldCreateDraft: false,
+        existingDraftId: previousDraftAction.draftId,
+        reason: "missing_original_content",
+      };
+    }
+
+    if (
       isDraftUnmodified({
         originalContent: previousDraftAction.content,
         currentDraft: currentDraftDetails,
         logger,
-      });
-
-    if (isUnmodified) {
+      })
+    ) {
       logger.info("Draft content matches, deleting draft.");
 
-      await Promise.all([
-        client.deleteDraft(previousDraftAction.draftId),
-        prisma.executedAction.update({
+      // Record the cleanup only once the draft is really gone, so a draft
+      // the provider kept is still tracked if the user sends it. Clearing the
+      // legacy wasDraftSent flag stops the deleted draft from looking like an
+      // unmigrated legacy row that sent-draft tracking still considers.
+      const deleted = await client.deleteDraft(previousDraftAction.draftId);
+      if (deleted) {
+        await prisma.executedAction.update({
           where: { id: previousDraftAction.id },
-          data: { wasDraftSent: false },
-        }),
-      ]);
+          data: {
+            draftStatus: DraftEmailStatus.CLEANED_UP_UNUSED,
+            wasDraftSent: null,
+          },
+        });
+      }
 
-      logger.info("Deleted draft and updated action status.");
+      logger.info("Deleted draft and updated action status.", { deleted });
+      return { shouldCreateDraft: true };
     } else {
-      logger.info("Draft content modified by user, skipping deletion.");
+      logger.info(
+        "Draft content modified by user, skipping replacement draft creation.",
+      );
+      return {
+        shouldCreateDraft: false,
+        existingDraftId: previousDraftAction.draftId,
+        reason: "modified",
+      };
     }
   } catch (error) {
     logger.error("Error finding or deleting previous draft", {
       error: (error as Error)?.message || error,
     });
+    return { shouldCreateDraft: true };
   }
 }
 
@@ -107,7 +156,7 @@ export async function updateExecutedActionWithDraftId({
   try {
     await prisma.executedAction.update({
       where: { id: actionId },
-      data: { draftId },
+      data: { draftId, draftStatus: DraftEmailStatus.PENDING },
     });
     logger.info("Updated executed action with draft ID", { actionId, draftId });
   } catch (error) {
@@ -122,12 +171,15 @@ export async function updateExecutedActionWithDraftId({
 /**
  * Extracts plain text from a draft, handling both Gmail and Outlook formats.
  */
-export function extractDraftPlainText(draft: ParsedMessage): string {
+export function extractDraftPlainText(
+  draft: ParsedMessage,
+  includeLinks = false,
+): string {
   if (draft.bodyContentType === "html") {
     return draft.textPlain
       ? convertEmailHtmlToText({
-          htmlText: draft.textPlain,
-          includeLinks: false,
+          htmlText: stripQuotedHtmlContent(draft.textPlain),
+          includeLinks,
         })
       : "";
   }
@@ -164,25 +216,62 @@ export function isDraftUnmodified({
   originalContent,
   currentDraft,
   logger,
+  includeLinks = false,
 }: {
   originalContent: string;
   currentDraft: ParsedMessage;
   logger: Logger;
+  includeLinks?: boolean;
 }): boolean {
-  const currentText = extractDraftPlainText(currentDraft);
+  const { text: currentText, source: comparisonSource } =
+    extractDraftComparisonText(currentDraft, includeLinks);
   const currentReplyContent = stripQuotedContent(currentText);
 
-  const originalWithBr = originalContent.replace(/\n/g, "<br>");
   const originalContentPlain = convertEmailHtmlToText({
-    htmlText: originalWithBr,
-    includeLinks: false,
+    htmlText: renderReplyBodyHtml(originalContent),
+    includeLinks,
   });
   const originalContentTrimmed = originalContentPlain.trim();
+  const isUnmodified = originalContentTrimmed === currentReplyContent;
+
+  logger.info("Checked draft unmodified status", {
+    comparisonSource,
+    hasTextHtml: !!currentDraft.textHtml,
+    hasTextPlain: !!currentDraft.textPlain,
+    bodyContentType: currentDraft.bodyContentType,
+    originalLength: originalContentTrimmed.length,
+    currentLength: currentReplyContent.length,
+    isUnmodified,
+  });
 
   logger.trace("Comparing draft content", {
+    comparisonSource,
     original: originalContentTrimmed,
     current: currentReplyContent,
   });
 
-  return originalContentTrimmed === currentReplyContent;
+  return isUnmodified;
+}
+
+function extractDraftComparisonText(
+  draft: ParsedMessage,
+  includeLinks: boolean,
+): {
+  text: string;
+  source: "textHtml" | "textPlain";
+} {
+  if (draft.textHtml) {
+    return {
+      text: convertEmailHtmlToText({
+        htmlText: stripQuotedHtmlContent(draft.textHtml),
+        includeLinks,
+      }),
+      source: "textHtml",
+    };
+  }
+
+  return {
+    text: extractDraftPlainText(draft, includeLinks),
+    source: "textPlain",
+  };
 }

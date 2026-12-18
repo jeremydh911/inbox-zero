@@ -1,27 +1,54 @@
 "use client";
 
-import React, { useState, useEffect } from "react";
-import type { ComponentProps } from "react";
+import React, { useState, useEffect, useRef } from "react";
 import Image from "next/image";
-import MuxPlayer from "@mux/mux-player-react";
 import { PlayIcon, X } from "lucide-react";
 import { CardGreen } from "@/components/ui/card";
-import {
-  Dialog,
-  DialogContent,
-  DialogTrigger,
-  DialogTitle,
-} from "@/components/ui/dialog";
+import { Dialog, DialogTrigger } from "@/components/ui/dialog";
 import { Button } from "@/components/ui/button";
-import { ClientOnly } from "@/components/ClientOnly";
+import { MutedText } from "@/components/Typography";
+import { VideoPlayerDialog } from "@/components/VideoPlayerDialog";
+import {
+  useVideoAnalytics,
+  type VideoAnalyticsConfig,
+} from "@/hooks/useVideoAnalytics";
 
-type VideoCardProps = ComponentProps<typeof VideoCard> & {
-  storageKey: string;
+type VideoAnalyticsProp = Pick<VideoAnalyticsConfig, "page" | "surface"> & {
+  title?: string;
 };
 
-export function DismissibleVideoCard({ storageKey, ...props }: VideoCardProps) {
+type VideoAnalytics = ReturnType<typeof useVideoAnalytics>;
+
+type VideoCardBaseProps = React.HTMLAttributes<HTMLDivElement> & {
+  icon?: React.ReactNode;
+  title: string;
+  description: string;
+  muxPlaybackId: string;
+};
+
+type DismissibleVideoCardProps = VideoCardBaseProps & {
+  storageKey: string;
+  videoAnalytics?: VideoAnalyticsProp;
+};
+
+export function DismissibleVideoCard({
+  storageKey,
+  videoAnalytics: videoAnalyticsConfig,
+  ...props
+}: DismissibleVideoCardProps) {
   const [isVisible, setIsVisible] = useState(true);
   const [isLoaded, setIsLoaded] = useState(false);
+  const hasTrackedView = useRef(false);
+  const analytics = useVideoAnalytics(
+    videoAnalyticsConfig
+      ? {
+          muxPlaybackId: props.muxPlaybackId,
+          page: videoAnalyticsConfig.page,
+          surface: videoAnalyticsConfig.surface,
+          title: videoAnalyticsConfig.title ?? props.title,
+        }
+      : undefined,
+  );
 
   useEffect(() => {
     const isDismissed = localStorage.getItem(storageKey) === "true";
@@ -29,27 +56,30 @@ export function DismissibleVideoCard({ storageKey, ...props }: VideoCardProps) {
     setIsLoaded(true);
   }, [storageKey]);
 
+  useEffect(() => {
+    if (!isLoaded || !isVisible || hasTrackedView.current) return;
+
+    hasTrackedView.current = true;
+    analytics.trackViewed();
+  }, [isLoaded, isVisible, analytics]);
+
   const handleClose = () => {
     setIsVisible(false);
     localStorage.setItem(storageKey, "true");
+    analytics.trackDismissed();
   };
 
   if (!isLoaded || !isVisible) {
     return null;
   }
 
-  return <VideoCard {...props} onClose={handleClose} />;
+  return <VideoCard {...props} analytics={analytics} onClose={handleClose} />;
 }
 
 const VideoCard = React.forwardRef<
   HTMLDivElement,
-  React.HTMLAttributes<HTMLDivElement> & {
-    icon?: React.ReactNode;
-    title: string;
-    description: string;
-    videoSrc?: string;
-    thumbnailSrc?: string;
-    muxPlaybackId?: string;
+  VideoCardBaseProps & {
+    analytics: VideoAnalytics;
     onClose?: () => void;
   }
 >(
@@ -59,15 +89,19 @@ const VideoCard = React.forwardRef<
       icon,
       title,
       description,
-      videoSrc,
-      thumbnailSrc,
       muxPlaybackId,
+      analytics,
       onClose,
       ...props
     },
     ref,
   ) => {
     const [isOpen, setIsOpen] = useState(false);
+
+    const openVideo = (trigger: "button" | "thumbnail") => {
+      setIsOpen(true);
+      analytics.trackOpened({ trigger });
+    };
 
     return (
       <CardGreen ref={ref} className={className} {...props}>
@@ -91,14 +125,12 @@ const VideoCard = React.forwardRef<
               )}
               <div className="flex-1">
                 <h3 className="text-lg font-semibold">{title}</h3>
-                <p className="mt-1 text-sm text-muted-foreground">
-                  {description}
-                </p>
+                <MutedText className="mt-1">{description}</MutedText>
                 <Button
                   className="mt-3"
                   size="sm"
                   variant="primaryBlack"
-                  onClick={() => setIsOpen(true)}
+                  onClick={() => openVideo("button")}
                   Icon={PlayIcon}
                 >
                   Watch Video
@@ -112,16 +144,12 @@ const VideoCard = React.forwardRef<
                   <button
                     type="button"
                     aria-label="Play video"
+                    onClick={() => openVideo("thumbnail")}
                     className="group relative cursor-pointer focus:outline-none focus-visible:ring-2 focus-visible:ring-green-500 focus-visible:ring-offset-2 rounded-lg overflow-hidden"
                   >
                     <div className="relative w-32 h-20 rounded-lg overflow-hidden bg-gray-100 dark:bg-gray-800">
                       <Image
-                        src={
-                          muxPlaybackId
-                            ? `https://image.mux.com/${muxPlaybackId}/thumbnail.jpg`
-                            : thumbnailSrc ||
-                              "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR4nGNgYAAAAAMAAWgmWQ0AAAAASUVORK5CYII="
-                        }
+                        src={`https://image.mux.com/${muxPlaybackId}/thumbnail.jpg`}
                         alt={title}
                         fill
                         className="object-cover transition-all duration-200 group-hover:scale-105"
@@ -135,31 +163,14 @@ const VideoCard = React.forwardRef<
                     </div>
                   </button>
                 </DialogTrigger>
-                <DialogContent className="max-w-6xl border-0 bg-transparent p-0 overflow-hidden">
-                  <DialogTitle className="sr-only">Video: {title}</DialogTitle>
-                  <div className="relative aspect-video w-full overflow-hidden rounded-lg">
-                    {muxPlaybackId ? (
-                      <ClientOnly>
-                        <MuxPlayer
-                          playbackId={muxPlaybackId}
-                          metadata={{ video_title: title }}
-                          accentColor="#3b82f6"
-                          className="size-full rounded-lg"
-                          style={{ overflow: "hidden" }}
-                          autoPlay
-                        />
-                      </ClientOnly>
-                    ) : (
-                      <iframe
-                        src={`${videoSrc}${videoSrc?.includes("?") ? "&" : "?"}autoplay=1&rel=0`}
-                        className="size-full rounded-lg"
-                        title={`Video: ${title}`}
-                        allowFullScreen
-                        allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; web-share"
-                      />
-                    )}
-                  </div>
-                </DialogContent>
+                <VideoPlayerDialog
+                  title={title}
+                  description={description}
+                  muxPlaybackId={muxPlaybackId}
+                  onVideoCompleted={analytics.trackCompleted}
+                  onVideoProgress={analytics.trackProgress}
+                  onVideoStarted={analytics.trackStarted}
+                />
               </Dialog>
             </div>
           </div>

@@ -1,6 +1,7 @@
 "use client";
 
 import Link from "next/link";
+import { Trans } from "@lingui/react/macro";
 import { usePostHog } from "posthog-js/react";
 import { cn } from "@/utils";
 import { Logo } from "@/components/new-landing/common/Logo";
@@ -30,20 +31,24 @@ export function Header({ className }: HeaderProps) {
       </div>
       <HeaderLinks />
       <div className="flex items-center gap-3">
-        <Button variant="secondary" asChild>
-          <Link
-            href="/login"
-            onClick={() => landingPageAnalytics.logInClicked(posthog)}
-          >
-            Log in
-          </Link>
-        </Button>
+        <div className="hidden md:block">
+          <Button variant="secondary" asChild>
+            <Link
+              href="/login"
+              onClick={() => landingPageAnalytics.logInClicked(posthog)}
+            >
+              <Trans>Log in</Trans>
+            </Link>
+          </Button>
+        </div>
         <Button asChild>
           <Link
             href="/login"
             onClick={() => landingPageAnalytics.getStartedClicked(posthog)}
           >
-            <span className="relative z-10">Get started free</span>
+            <span className="relative z-10">
+              <Trans>Get started free</Trans>
+            </span>
           </Link>
         </Button>
       </div>

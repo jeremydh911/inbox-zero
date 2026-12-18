@@ -1,101 +1,123 @@
 "use client";
 
+import { useCallback, useState } from "react";
 import Link from "next/link";
+import { useSearchParams } from "next/navigation";
+import { useAction } from "next-safe-action/hooks";
+import { msg } from "@lingui/core/macro";
+import { Trans, useLingui } from "@lingui/react/macro";
 import {
   ArchiveIcon,
   CheckIcon,
-  MailIcon,
-  BanIcon,
   BotIcon,
   type LucideIcon,
-  ChromeIcon,
   CalendarIcon,
+  GlobeIcon,
+  UsersIcon,
+  MessageSquareIcon,
+  InboxIcon,
+  Loader2Icon,
+  MailIcon,
 } from "lucide-react";
-import { useLocalStorage } from "usehooks-ts";
-import { PageHeading, SectionDescription } from "@/components/Typography";
+import {
+  MutedText,
+  PageHeading,
+  SectionDescription,
+} from "@/components/Typography";
 import { Card } from "@/components/ui/card";
 import { prefixPath } from "@/utils/path";
 import { useSetupProgress } from "@/hooks/useSetupProgress";
+import { FeatureIcon } from "@/components/FeatureIcon";
 import { LoadingContent } from "@/components/LoadingContent";
 import { EXTENSION_URL } from "@/utils/config";
+import { env } from "@/env";
 import { isGoogleProvider } from "@/utils/email/provider-types";
 import { useAccount } from "@/providers/EmailAccountProvider";
 import {
   STEP_KEYS,
-  getStepNumber,
-} from "@/app/(app)/[emailAccountId]/onboarding/steps";
+  getOnboardingStepHref,
+} from "@/app/(app)/[emailAccountId]/onboarding/onboardingFlow";
+import { InviteMemberModal } from "@/components/InviteMemberModal";
+import { BRAND_NAME } from "@/utils/branding";
+import { dismissHintAction } from "@/utils/actions/hints";
+import { toastError } from "@/components/Toast";
+import { createClientLogger } from "@/utils/logger-client";
+import { withSetupActionTimeout } from "./setup-action-timeout";
+
+const SETUP_ACTION_TIMEOUT_MS = 15_000;
+const logger = createClientLogger("setup");
+
+type DismissibleSetupStep =
+  | "emailApp"
+  | "aiAssistant"
+  | "bulkUnsubscribe"
+  | "calendarConnected"
+  | "teamInvite"
+  | "tabsExtension";
 
 function FeatureCard({
   emailAccountId,
   href,
   icon: Icon,
-  iconBg,
-  iconColor,
   title,
   description,
 }: {
   emailAccountId: string;
   href: `/${string}`;
   icon: LucideIcon;
-  iconBg: string;
-  iconColor: string;
   title: string;
   description: string;
 }) {
   return (
     <Link href={prefixPath(emailAccountId, href)} className="block">
       <div className="h-full rounded-lg p-6 shadow transition-shadow hover:bg-muted/50 hover:shadow-md">
-        <div
-          className={`mb-4 inline-flex h-10 w-10 items-center justify-center rounded-full ${iconBg}`}
-        >
-          <Icon className={`h-5 w-5 ${iconColor}`} />
+        <div className="mb-2 flex items-center gap-3">
+          <FeatureIcon>
+            <Icon className="h-4 w-4" />
+          </FeatureIcon>
+          <h3 className="text-lg font-medium text-foreground">{title}</h3>
         </div>
-        <h3 className="mb-2 text-lg font-medium text-foreground">{title}</h3>
-        <p className="text-sm text-muted-foreground">{description}</p>
+        <MutedText>{description}</MutedText>
       </div>
     </Link>
   );
 }
 
-function getFeatures(provider: string) {
+function getFeatures() {
   const features = [
-    {
-      href: "/automation",
-      icon: BotIcon,
-      iconBg: "bg-green-100 dark:bg-green-900/50",
-      iconColor: "text-green-600 dark:text-green-400",
-      title: "AI Assistant",
-      description:
-        "Your personal email assistant that organizes, archives, and drafts replies",
-    },
-    {
-      href: "/bulk-unsubscribe",
-      icon: ArchiveIcon,
-      iconBg: "bg-purple-100 dark:bg-purple-900/50",
-      iconColor: "text-purple-600 dark:text-purple-400",
-      title: "Bulk Unsubscribe",
-      description: "Easily unsubscribe from unwanted newsletters in one click",
-    },
-    ...(isGoogleProvider(provider)
+    ...(env.NEXT_PUBLIC_EMAIL_SEND_ENABLED && env.NEXT_PUBLIC_MAIL_APP_ENABLED
       ? [
           {
-            href: "/reply-zero",
+            href: "/mail",
             icon: MailIcon,
-            iconBg: "bg-blue-100 dark:bg-blue-900/50",
-            iconColor: "text-blue-600 dark:text-blue-400",
-            title: "Reply Zero",
-            description:
-              "Track emails needing replies & follow-ups. Get AI-drafted responses",
+            title: msg`Email app`,
+            description: msg`Read and send email from every account in one fast inbox`,
           } as const,
         ]
       : []),
     {
-      href: "/cold-email-blocker",
-      icon: BanIcon,
-      iconBg: "bg-orange-100 dark:bg-orange-900/50",
-      iconColor: "text-orange-600 dark:text-orange-400",
-      title: "Cold Email Blocker",
-      description: "Filter out unsolicited messages and keep your inbox clean",
+      href: "/assistant",
+      icon: MessageSquareIcon,
+      title: msg`Chat`,
+      description: msg`Chat with your inbox to find information and take actions`,
+    },
+    {
+      href: "/automation",
+      icon: BotIcon,
+      title: msg`Assistant`,
+      description: msg`Your personal email assistant that organizes, archives, and drafts replies`,
+    },
+    {
+      href: "/bulk-unsubscribe",
+      icon: ArchiveIcon,
+      title: msg`Bulk Unsubscribe`,
+      description: msg`Easily unsubscribe from unwanted newsletters in one click`,
+    },
+    {
+      href: "/bulk-archive",
+      icon: InboxIcon,
+      title: msg`Bulk Archive`,
+      description: msg`Quickly clean up your inbox by archiving old emails`,
     },
   ] as const;
 
@@ -104,18 +126,21 @@ function getFeatures(provider: string) {
 
 function FeatureGrid({
   emailAccountId,
-  provider,
 }: {
   emailAccountId: string;
   provider: string;
 }) {
+  const { i18n } = useLingui();
+
   return (
     <div className="grid grid-cols-1 gap-2 sm:grid-cols-2 sm:gap-4">
-      {getFeatures(provider).map((feature) => (
+      {getFeatures().map((feature) => (
         <FeatureCard
           key={feature.href}
           emailAccountId={emailAccountId}
           {...feature}
+          title={i18n._(feature.title)}
+          description={i18n._(feature.description)}
         />
       ))}
     </div>
@@ -125,8 +150,6 @@ function FeatureGrid({
 const StepItem = ({
   href,
   icon,
-  iconBg,
-  iconColor,
   title,
   timeEstimate,
   completed,
@@ -134,19 +157,27 @@ const StepItem = ({
   linkProps,
   onMarkDone,
   showMarkDone,
+  markDoneText,
+  markDoneDisabled,
+  markDonePending,
+  onActionClick,
 }: {
   href: string;
   icon: React.ReactNode;
-  iconBg: string;
-  iconColor: string;
   title: string;
   timeEstimate: string;
-  completed: boolean;
+  completed?: boolean;
   actionText: string;
   linkProps?: { target?: string; rel?: string };
   onMarkDone?: () => void;
   showMarkDone?: boolean;
+  markDoneText?: string;
+  markDoneDisabled?: boolean;
+  markDonePending?: boolean;
+  onActionClick?: () => void;
 }) => {
+  const { t } = useLingui();
+  const markDoneLabel = markDoneText ?? t`Mark Done`;
   const handleMarkDone = (e: React.MouseEvent) => {
     e.preventDefault();
     e.stopPropagation();
@@ -158,49 +189,63 @@ const StepItem = ({
       className={`border-b border-border last:border-0 ${completed ? "opacity-60" : ""}`}
     >
       <div className="flex items-center justify-between gap-8 p-4">
-        <div className="flex max-w-lg items-center">
-          <div
-            className={`size-10 ${iconBg} mr-3 flex flex-shrink-0 items-center justify-center rounded-full`}
-          >
-            <div className={iconColor}>{icon}</div>
-          </div>
+        <Link
+          href={href}
+          {...linkProps}
+          className="flex max-w-lg min-w-0 flex-1 items-center rounded-md -m-2 p-2 transition-colors hover:bg-muted/40"
+        >
+          <FeatureIcon className="mr-3 flex-shrink-0">{icon}</FeatureIcon>
           <div>
             <h3 className="font-medium text-foreground">{title}</h3>
             <p className="mt-0.5 text-xs text-muted-foreground/75">
               {timeEstimate}
             </p>
           </div>
-        </div>
+        </Link>
 
         <div className="flex items-center gap-2">
           {completed ? (
-            <Link href={href} {...linkProps}>
-              <div className="flex size-6 items-center justify-center rounded-full bg-green-100 dark:bg-green-900/50">
-                <CheckIcon
-                  size={14}
-                  className="text-green-600 dark:text-green-400"
-                />
-              </div>
-            </Link>
+            <div className="flex size-6 items-center justify-center rounded-full bg-green-100 dark:bg-green-900/50">
+              <CheckIcon
+                size={14}
+                className="text-green-600 dark:text-green-400"
+              />
+            </div>
           ) : (
             <>
+              {onActionClick ? (
+                <button
+                  type="button"
+                  onClick={onActionClick}
+                  className="rounded-md bg-blue-100 px-3 py-1 text-sm text-blue-600 hover:bg-blue-200 dark:bg-blue-900/50 dark:text-blue-400 dark:hover:bg-blue-900/75"
+                >
+                  {actionText}
+                </button>
+              ) : (
+                <Link
+                  href={href}
+                  {...linkProps}
+                  className="rounded-md bg-blue-100 px-3 py-1 text-sm text-blue-600 hover:bg-blue-200 dark:bg-blue-900/50 dark:text-blue-400 dark:hover:bg-blue-900/75"
+                >
+                  {actionText}
+                </Link>
+              )}
+
               {showMarkDone && (
                 <button
                   type="button"
                   onClick={handleMarkDone}
-                  className="rounded-md bg-slate-100 px-3 py-1 text-sm text-slate-600 hover:bg-slate-200 dark:bg-slate-800 dark:text-slate-400 dark:hover:bg-slate-700"
+                  disabled={markDoneDisabled}
+                  title={markDoneLabel}
+                  className="flex size-6 items-center justify-center rounded-full bg-slate-100 text-slate-400 transition-colors hover:bg-green-100 hover:text-green-600 dark:bg-slate-800 dark:text-slate-500 dark:hover:bg-green-900/50 dark:hover:text-green-400"
                 >
-                  Mark Done
+                  {markDonePending ? (
+                    <Loader2Icon size={14} className="animate-spin" />
+                  ) : (
+                    <CheckIcon size={14} />
+                  )}
                 </button>
               )}
-
-              <Link
-                href={href}
-                {...linkProps}
-                className="rounded-md bg-blue-100 px-3 py-1 text-sm text-blue-600 hover:bg-blue-200 dark:bg-blue-900/50 dark:text-blue-400 dark:hover:bg-blue-900/75"
-              >
-                {actionText}
-              </Link>
             </>
           )}
         </div>
@@ -214,37 +259,94 @@ function Checklist({
   provider,
   completedCount,
   totalSteps,
-  progressPercentage,
   isBulkUnsubscribeConfigured,
   isAiAssistantConfigured,
   isCalendarConnected,
+  showCalendarStep,
+  isEmailAppOpened,
+  showEmailAppStep,
+  isTabsExtensionCompleted,
+  teamInvite,
+  onSetupProgressChanged,
 }: {
   emailAccountId: string;
   provider: string;
   completedCount: number;
   totalSteps: number;
-  progressPercentage: number;
   isBulkUnsubscribeConfigured: boolean;
   isAiAssistantConfigured: boolean;
   isCalendarConnected: boolean;
+  showCalendarStep: boolean;
+  isEmailAppOpened: boolean;
+  showEmailAppStep: boolean;
+  isTabsExtensionCompleted: boolean;
+  teamInvite: {
+    completed: boolean;
+    organizationId: string | undefined;
+  } | null;
+  onSetupProgressChanged: (stepKey: DismissibleSetupStep) => void;
 }) {
-  const [isExtensionInstalled, setIsExtensionInstalled] = useLocalStorage(
-    "inbox-zero-extension-installed",
-    false,
+  const { t } = useLingui();
+  const { executeAsync: dismissSetupStep } = useAction(dismissHintAction);
+  const [isInviteModalOpen, setIsInviteModalOpen] = useState(false);
+  const [pendingStep, setPendingStep] = useState<DismissibleSetupStep | null>(
+    null,
+  );
+  const progressPercentage = (completedCount / totalSteps) * 100;
+
+  const handleMarkStepDone = useCallback(
+    async (stepKey: DismissibleSetupStep) => {
+      if (pendingStep) {
+        return;
+      }
+
+      setPendingStep(stepKey);
+
+      try {
+        const result = await withSetupActionTimeout(
+          dismissSetupStep({
+            hintId: `setup:${stepKey}:${emailAccountId}`,
+          }),
+          SETUP_ACTION_TIMEOUT_MS,
+        );
+
+        if (result?.serverError || result?.validationErrors) {
+          toastError({ description: t`Failed to skip this step` });
+          return;
+        }
+
+        onSetupProgressChanged(stepKey);
+      } catch (error) {
+        logger.warn("Setup step dismissal failed", {
+          stepKey,
+          error: error instanceof Error ? error.message : "Unknown error",
+        });
+        toastError({
+          description: t`Failed to skip this step. Please try again.`,
+        });
+      } finally {
+        setPendingStep(null);
+      }
+    },
+    [dismissSetupStep, emailAccountId, onSetupProgressChanged, pendingStep, t],
   );
 
-  const handleMarkExtensionDone = () => {
-    setIsExtensionInstalled(true);
+  const handleOpenInviteModal = () => {
+    setIsInviteModalOpen(true);
   };
 
   return (
     <Card className="mb-6 overflow-hidden">
       <div className="border-b border-border p-4">
         <div className="flex items-center justify-between">
-          <h2 className="font-semibold text-foreground">Complete your setup</h2>
+          <h2 className="font-semibold text-foreground">
+            <Trans>Complete your setup</Trans>
+          </h2>
           <div className="flex items-center gap-3">
             <span className="text-sm text-muted-foreground hidden sm:block">
-              {completedCount} of {totalSteps} completed
+              <Trans>
+                {completedCount} of {totalSteps} completed
+              </Trans>
             </span>
             <div className="h-2 w-32 overflow-hidden rounded-full bg-muted">
               <div
@@ -256,54 +358,100 @@ function Checklist({
         </div>
       </div>
 
+      {showEmailAppStep && (
+        <StepItem
+          href={prefixPath(emailAccountId, "/mail")}
+          icon={<MailIcon size={18} />}
+          title={t`Try the ${BRAND_NAME} email app`}
+          timeEstimate={t`1 minute`}
+          completed={isEmailAppOpened}
+          actionText={t`Open`}
+          onMarkDone={() => handleMarkStepDone("emailApp")}
+          showMarkDone
+          markDoneDisabled={pendingStep !== null}
+          markDonePending={pendingStep === "emailApp"}
+        />
+      )}
+
       <StepItem
-        href={prefixPath(
-          emailAccountId,
-          `/onboarding?step=${getStepNumber(STEP_KEYS.LABELS)}`,
-        )}
-        icon={<BotIcon size={20} />}
-        iconBg="bg-green-100 dark:bg-green-900/50"
-        iconColor="text-green-500 dark:text-green-400"
-        title="Set up your Personal Assistant"
-        timeEstimate="5 minutes"
+        href={getOnboardingStepHref(emailAccountId, STEP_KEYS.LABELS)}
+        icon={<BotIcon size={18} />}
+        title={t`Set up your Personal Assistant`}
+        timeEstimate={t`5 minutes`}
         completed={isAiAssistantConfigured}
-        actionText="Set up"
+        actionText={t`Set up`}
+        onMarkDone={() => handleMarkStepDone("aiAssistant")}
+        showMarkDone
+        markDoneDisabled={pendingStep !== null}
+        markDonePending={pendingStep === "aiAssistant"}
       />
 
       <StepItem
         href={prefixPath(emailAccountId, "/bulk-unsubscribe")}
-        icon={<ArchiveIcon size={20} />}
-        iconBg="bg-purple-100 dark:bg-purple-900/50"
-        iconColor="text-purple-500 dark:text-purple-400"
-        title="Unsubscribe from a newsletter you don't read"
-        timeEstimate="2 minutes"
+        icon={<ArchiveIcon size={18} />}
+        title={t`Unsubscribe from a newsletter you don't read`}
+        timeEstimate={t`2 minutes`}
         completed={isBulkUnsubscribeConfigured}
-        actionText="View"
+        actionText={t`View`}
+        onMarkDone={() => handleMarkStepDone("bulkUnsubscribe")}
+        showMarkDone
+        markDoneDisabled={pendingStep !== null}
+        markDonePending={pendingStep === "bulkUnsubscribe"}
       />
 
-      <StepItem
-        href={prefixPath(emailAccountId, "/calendars")}
-        icon={<CalendarIcon size={20} />}
-        iconBg="bg-blue-100 dark:bg-blue-900/50"
-        iconColor="text-blue-500 dark:text-blue-400"
-        title="Connect your calendar"
-        timeEstimate="2 minutes"
-        completed={isCalendarConnected}
-        actionText="Connect"
-      />
+      {showCalendarStep && (
+        <StepItem
+          href={prefixPath(emailAccountId, "/calendars")}
+          icon={<CalendarIcon size={18} />}
+          title={t`Connect your calendar`}
+          timeEstimate={t`2 minutes`}
+          completed={isCalendarConnected}
+          actionText={t`Connect`}
+          onMarkDone={() => handleMarkStepDone("calendarConnected")}
+          showMarkDone
+          markDoneDisabled={pendingStep !== null}
+          markDonePending={pendingStep === "calendarConnected"}
+        />
+      )}
+
+      {teamInvite && (
+        <StepItem
+          href={prefixPath(emailAccountId, "/organization")}
+          icon={<UsersIcon size={18} />}
+          title={t`Invite team members`}
+          timeEstimate={t`2 minutes`}
+          completed={teamInvite.completed}
+          actionText={t`Invite`}
+          onMarkDone={() => handleMarkStepDone("teamInvite")}
+          markDoneDisabled={pendingStep !== null}
+          markDonePending={pendingStep === "teamInvite"}
+          showMarkDone
+          markDoneText={t`Skip`}
+          onActionClick={handleOpenInviteModal}
+        />
+      )}
+
+      {teamInvite && (
+        <InviteMemberModal
+          organizationId={teamInvite.organizationId}
+          open={isInviteModalOpen}
+          onOpenChange={setIsInviteModalOpen}
+          trigger={null}
+        />
+      )}
 
       {isGoogleProvider(provider) && (
         <StepItem
           href={EXTENSION_URL}
           linkProps={{ target: "_blank", rel: "noopener noreferrer" }}
-          icon={<ChromeIcon size={20} />}
-          iconBg="bg-orange-100 dark:bg-orange-900/50"
-          iconColor="text-orange-500 dark:text-orange-400"
-          title="Optional: Install the Inbox Zero Tabs extension"
-          timeEstimate="1 minute"
-          completed={isExtensionInstalled}
-          actionText="Install"
-          onMarkDone={handleMarkExtensionDone}
+          icon={<GlobeIcon size={18} />}
+          title={t`Optional: Install the ${BRAND_NAME} Tabs extension`}
+          timeEstimate={t`1 minute`}
+          completed={isTabsExtensionCompleted}
+          actionText={t`Install`}
+          onMarkDone={() => handleMarkStepDone("tabsExtension")}
+          markDoneDisabled={pendingStep !== null}
+          markDonePending={pendingStep === "tabsExtension"}
           showMarkDone={true}
         />
       )}
@@ -313,7 +461,21 @@ function Checklist({
 
 export function SetupContent() {
   const { emailAccountId, provider } = useAccount();
-  const { data, isLoading, error } = useSetupProgress();
+  const { data, isLoading, error, mutate } = useSetupProgress();
+  const searchParams = useSearchParams();
+  const forceSetupMode = searchParams.get("forceSetup") === "1";
+  const handleSetupProgressChanged = useCallback(
+    (stepKey: DismissibleSetupStep) => {
+      mutate(
+        (currentData) =>
+          currentData
+            ? getUpdatedSetupProgress(currentData, stepKey)
+            : currentData,
+        { revalidate: true },
+      );
+    },
+    [mutate],
+  );
 
   return (
     <LoadingContent loading={isLoading} error={error}>
@@ -324,9 +486,16 @@ export function SetupContent() {
           isAiAssistantConfigured={data.steps.aiAssistant}
           isBulkUnsubscribeConfigured={data.steps.bulkUnsubscribe}
           isCalendarConnected={data.steps.calendarConnected}
+          showCalendarStep={data.showCalendarStep}
+          isEmailAppOpened={data.steps.emailApp}
+          showEmailAppStep={data.showEmailAppStep}
+          isTabsExtensionCompleted={data.tabsExtensionCompleted}
           completedCount={data.completed}
           totalSteps={data.total}
           isSetupComplete={data.isComplete}
+          forceSetupMode={forceSetupMode}
+          teamInvite={data.teamInvite}
+          onSetupProgressChanged={handleSetupProgressChanged}
         />
       )}
     </LoadingContent>
@@ -339,46 +508,124 @@ function SetupPageContent({
   isBulkUnsubscribeConfigured,
   isAiAssistantConfigured,
   isCalendarConnected,
+  showCalendarStep,
+  isEmailAppOpened,
+  showEmailAppStep,
+  isTabsExtensionCompleted,
   completedCount,
   totalSteps,
   isSetupComplete,
+  forceSetupMode,
+  teamInvite,
+  onSetupProgressChanged,
 }: {
   emailAccountId: string;
   provider: string;
   isBulkUnsubscribeConfigured: boolean;
   isAiAssistantConfigured: boolean;
   isCalendarConnected: boolean;
+  showCalendarStep: boolean;
+  isEmailAppOpened: boolean;
+  showEmailAppStep: boolean;
+  isTabsExtensionCompleted: boolean;
   completedCount: number;
   totalSteps: number;
   isSetupComplete: boolean;
+  forceSetupMode: boolean;
+  teamInvite: {
+    completed: boolean;
+    organizationId: string | undefined;
+  } | null;
+  onSetupProgressChanged: (stepKey: DismissibleSetupStep) => void;
 }) {
-  const progressPercentage = (completedCount / totalSteps) * 100;
+  const { t } = useLingui();
+  const shouldShowSetupChecklist = forceSetupMode || !isSetupComplete;
 
   return (
     <div className="mx-auto flex min-h-screen w-full max-w-3xl flex-col p-6">
       <div className="mb-4 sm:mb-8">
-        <PageHeading className="text-center">Welcome to Inbox Zero</PageHeading>
+        <PageHeading className="text-center">{t`Welcome to ${BRAND_NAME}`}</PageHeading>
         <SectionDescription className="mt-2 text-center text-base">
-          {isSetupComplete
-            ? "What would you like to do?"
-            : "Complete these steps to get the most out of Inbox Zero"}
+          {shouldShowSetupChecklist
+            ? t`Complete these steps to get the most out of ${BRAND_NAME}`
+            : t`What would you like to do?`}
         </SectionDescription>
       </div>
 
-      {isSetupComplete ? (
-        <FeatureGrid emailAccountId={emailAccountId} provider={provider} />
-      ) : (
+      {/* <StatsCardGrid /> */}
+
+      {shouldShowSetupChecklist ? (
         <Checklist
           emailAccountId={emailAccountId}
           provider={provider}
           isBulkUnsubscribeConfigured={isBulkUnsubscribeConfigured}
           isAiAssistantConfigured={isAiAssistantConfigured}
           isCalendarConnected={isCalendarConnected}
+          showCalendarStep={showCalendarStep}
+          isEmailAppOpened={isEmailAppOpened}
+          showEmailAppStep={showEmailAppStep}
+          isTabsExtensionCompleted={isTabsExtensionCompleted}
           completedCount={completedCount}
           totalSteps={totalSteps}
-          progressPercentage={progressPercentage}
+          teamInvite={teamInvite}
+          onSetupProgressChanged={onSetupProgressChanged}
         />
+      ) : (
+        <FeatureGrid emailAccountId={emailAccountId} provider={provider} />
       )}
     </div>
   );
+}
+
+function getUpdatedSetupProgress(
+  currentData: NonNullable<ReturnType<typeof useSetupProgress>["data"]>,
+  stepKey: DismissibleSetupStep,
+) {
+  if (stepKey === "tabsExtension") {
+    return currentData.tabsExtensionCompleted
+      ? currentData
+      : { ...currentData, tabsExtensionCompleted: true };
+  }
+
+  const nextSteps = { ...currentData.steps };
+  let completedIncrement = 0;
+
+  if (stepKey === "teamInvite") {
+    if (!currentData.teamInvite || currentData.teamInvite.completed) {
+      return currentData;
+    }
+
+    completedIncrement = 1;
+
+    return {
+      ...currentData,
+      completed: Math.min(
+        currentData.completed + completedIncrement,
+        currentData.total,
+      ),
+      isComplete:
+        currentData.completed + completedIncrement >= currentData.total,
+      teamInvite: {
+        ...currentData.teamInvite,
+        completed: true,
+      },
+    };
+  }
+
+  if (nextSteps[stepKey]) {
+    return currentData;
+  }
+
+  nextSteps[stepKey] = true;
+  completedIncrement = 1;
+
+  return {
+    ...currentData,
+    steps: nextSteps,
+    completed: Math.min(
+      currentData.completed + completedIncrement,
+      currentData.total,
+    ),
+    isComplete: currentData.completed + completedIncrement >= currentData.total,
+  };
 }

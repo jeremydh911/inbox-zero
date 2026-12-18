@@ -4,10 +4,12 @@ import { after } from "next/server";
 import {
   saveOnboardingAnswersBody,
   saveOnboardingFeaturesSchema,
+  saveSignupIntentSchema,
 } from "@/utils/actions/onboarding.validation";
 import { actionClientUser } from "@/utils/actions/safe-action";
 import prisma from "@/utils/prisma";
 import { updateContactCompanySize, updateContactRole } from "@inboxzero/loops";
+import { trackOnboardingAnswer, trackSignupIntent } from "@/utils/posthog";
 
 export const completedOnboardingAction = actionClientUser
   .metadata({ name: "completedOnboarding" })
@@ -18,6 +20,18 @@ export const completedOnboardingAction = actionClientUser
     });
   });
 
+export const saveSignupIntentAction = actionClientUser
+  .metadata({ name: "saveSignupIntent" })
+  .inputSchema(saveSignupIntentSchema)
+  .action(async ({ parsedInput: { intent }, ctx: { userId, userEmail } }) => {
+    await prisma.user.update({
+      where: { id: userId },
+      data: { signupIntent: intent },
+    });
+
+    after(() => trackSignupIntent(userEmail, intent));
+  });
+
 export const saveOnboardingAnswersAction = actionClientUser
   .metadata({ name: "saveOnboardingAnswers" })
   .inputSchema(saveOnboardingAnswersBody)
@@ -26,6 +40,7 @@ export const saveOnboardingAnswersAction = actionClientUser
       parsedInput: { surveyId, questions, answers },
       ctx: { userId, userEmail, logger },
     }) => {
+      // biome-ignore lint/suspicious/noExplicitAny: existing loose external shape
       function extractSurveyAnswers(questions: any[], answers: any) {
         const result: {
           surveyFeatures?: string[];
@@ -108,26 +123,6 @@ export const saveOnboardingAnswersAction = actionClientUser
 
       const extractedAnswers = extractSurveyAnswers(questions, answers);
 
-      after(async () => {
-        if (extractedAnswers.surveyRole) {
-          await updateContactRole({
-            email: userEmail,
-            role: extractedAnswers.surveyRole,
-          }).catch((error) => {
-            logger.error("Loops: Error updating role", { error });
-          });
-        }
-
-        if (extractedAnswers.surveyCompanySize) {
-          await updateContactCompanySize({
-            email: userEmail,
-            companySize: extractedAnswers.surveyCompanySize,
-          }).catch((error) => {
-            logger.error("Loops: Error updating company size", { error });
-          });
-        }
-      });
-
       await prisma.user.update({
         where: { id: userId },
         data: {
@@ -139,6 +134,36 @@ export const saveOnboardingAnswersAction = actionClientUser
           surveySource: extractedAnswers.surveySource,
           surveyImprovements: extractedAnswers.surveyImprovements,
         },
+      });
+
+      after(async () => {
+        await Promise.all([
+          extractedAnswers.surveyRole
+            ? updateContactRole({
+                email: userEmail,
+                role: extractedAnswers.surveyRole,
+              }).catch((error) => {
+                logger.error("Loops: Error updating role", { error });
+              })
+            : null,
+          extractedAnswers.surveyCompanySize
+            ? updateContactCompanySize({
+                email: userEmail,
+                companySize: extractedAnswers.surveyCompanySize,
+              }).catch((error) => {
+                logger.error("Loops: Error updating company size", { error });
+              })
+            : null,
+          Object.keys(extractedAnswers).length > 0
+            ? trackOnboardingAnswer(userEmail, extractedAnswers).catch(
+                (error) => {
+                  logger.error("PostHog: Error tracking onboarding answers", {
+                    error,
+                  });
+                },
+              )
+            : null,
+        ]);
       });
     },
   );

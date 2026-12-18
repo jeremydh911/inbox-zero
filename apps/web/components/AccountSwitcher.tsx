@@ -1,7 +1,8 @@
 "use client";
 
+import { Trans } from "@lingui/react/macro";
 import { useCallback } from "react";
-import { usePathname, useSearchParams } from "next/navigation";
+import { useParams, usePathname, useSearchParams } from "next/navigation";
 import Link from "next/link";
 import { ChevronsUpDown, Plus } from "lucide-react";
 import {
@@ -21,7 +22,10 @@ import {
 import { useAccounts } from "@/hooks/useAccounts";
 import type { GetEmailAccountsResponse } from "@/app/api/user/email-accounts/route";
 import { useAccount } from "@/providers/EmailAccountProvider";
+import { setLastEmailAccountAction } from "@/utils/actions/email-account-cookie";
 import { ProfileImage } from "@/components/ProfileImage";
+import { getAccountSwitchUrl } from "@/utils/account-switch-url";
+import { redirectToSafeUrl } from "@/utils/redirect";
 export function AccountSwitcher() {
   const { data: accountsData } = useAccounts();
 
@@ -45,22 +49,35 @@ export function AccountSwitcherInternal({
 
   const pathname = usePathname();
   const searchParams = useSearchParams();
+  const params = useParams<{ emailAccountId?: string }>();
 
   const getHref = useCallback(
     (emailAccountId: string) => {
       if (!activeEmailAccountId) return `/${emailAccountId}/setup`;
 
-      const basePath = pathname.split("?")[0] || "/";
-      const newBasePath = basePath.replace(
-        activeEmailAccountId,
-        emailAccountId,
-      );
-
-      const tab = searchParams.get("tab");
-
-      return `${newBasePath}${tab ? `?tab=${tab}` : ""}`;
+      return getAccountSwitchUrl({
+        pathname,
+        currentAccountId: params.emailAccountId,
+        targetAccountId: emailAccountId,
+        tab: searchParams.get("tab"),
+      });
     },
-    [pathname, activeEmailAccountId, searchParams],
+    [pathname, activeEmailAccountId, params.emailAccountId, searchParams],
+  );
+
+  const handleSelect = useCallback(
+    async (emailAccountId: string) => {
+      try {
+        await setLastEmailAccountAction({ emailAccountId });
+      } catch {
+        // Ignore cookie update failures and continue navigation.
+      }
+
+      // Force a hard page reload to refresh all data.
+      // I tried to fix with resetting the SWR cache but it didn't seem to work. This is much more reliable anyway.
+      redirectToSafeUrl(getHref(emailAccountId));
+    },
+    [getHref],
   );
 
   if (isLoading) return null;
@@ -97,7 +114,9 @@ export function AccountSwitcherInternal({
                   </div>
                 </>
               ) : (
-                <div>Choose account</div>
+                <div>
+                  <Trans>Choose account</Trans>
+                </div>
               )}
               <ChevronsUpDown className="ml-auto" />
             </SidebarMenuButton>
@@ -109,16 +128,14 @@ export function AccountSwitcherInternal({
             sideOffset={4}
           >
             <DropdownMenuLabel className="text-xs text-muted-foreground">
-              Accounts
+              <Trans>Accounts</Trans>
             </DropdownMenuLabel>
             {emailAccounts.map((emailAccount) => (
               <DropdownMenuItem
                 key={emailAccount.id}
                 className="gap-2 p-2"
                 onSelect={() => {
-                  // Force a hard page reload to refresh all data.
-                  // I tried to fix with resetting the SWR cache but it didn't seem to work. This is much more reliable anyway.
-                  window.location.href = getHref(emailAccount.id);
+                  handleSelect(emailAccount.id);
                 }}
               >
                 <ProfileImage
@@ -144,7 +161,7 @@ export function AccountSwitcherInternal({
                   <Plus className="size-4" />
                 </div>
                 <div className="font-medium text-muted-foreground">
-                  Add or manage accounts
+                  <Trans>Add or manage accounts</Trans>
                 </div>
               </DropdownMenuItem>
             </Link>

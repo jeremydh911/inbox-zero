@@ -3,11 +3,19 @@ import type { ModelType } from "@/utils/llms/model";
 import type { ParsedMessage, RuleWithActions } from "@/utils/types";
 import type { EmailProvider } from "@/utils/email/types";
 import { aiDetermineThreadStatus } from "@/utils/ai/reply/determine-thread-status";
-import { getEmailForLLM } from "@/utils/get-email-from-message";
 import { createScopedLogger } from "@/utils/logger";
 import { SystemType, ThreadTrackerType } from "@/generated/prisma/enums";
 import prisma from "@/utils/prisma";
 import { sortByInternalDate } from "@/utils/date";
+import { getSendAsEmails, isSentByUser } from "@/utils/email/send-as";
+import { withPrismaRetry } from "@/utils/prisma-retry";
+import { findExcludingGroupItem } from "@/utils/group/find-matching-group";
+import { evaluateRuleConditions } from "@/utils/ai/choose-rule/match-rules";
+import { getConditionTypes } from "@/utils/condition";
+import {
+  buildThreadStatusMessagesForLLM,
+  excludeAssistantMessages,
+} from "@/utils/reply-tracker/thread-status-context";
 
 const logger = createScopedLogger("conversation-status-handler");
 
@@ -41,9 +49,10 @@ export async function determineConversationStatus({
   });
 
   // For test messages with fake IDs, skip the API call and use the message itself as the thread
-  const threadMessages = isTest
-    ? [message]
-    : await provider.getThreadMessages(message.threadId);
+  const [threadMessages, sendAsEmails] = await Promise.all([
+    isTest ? [message] : provider.getThreadMessages(message.threadId),
+    getSendAsEmails({ provider, userEmail: emailAccount.email, logger }),
+  ]);
 
   if (!threadMessages?.length) {
     logger.error("No thread messages found");
@@ -53,20 +62,28 @@ export async function determineConversationStatus({
     };
   }
 
-  const sortedMessages = [...threadMessages].sort(sortByInternalDate());
+  const sortedMessages = excludeAssistantMessages({
+    messages: [...threadMessages].sort(sortByInternalDate()),
+    userEmail: emailAccount.email,
+  });
 
-  const threadMessagesForLLM = sortedMessages.map((m, index) =>
-    getEmailForLLM(m, {
-      maxLength: index === sortedMessages.length - 1 ? 2000 : 500,
-      extractReply: true,
-      removeForwarded: false,
-    }),
-  );
+  if (!sortedMessages.length) {
+    logger.info("Thread only contains assistant messages, skipping");
+    return {
+      rule: null,
+      reason: "Thread only contains assistant messages",
+    };
+  }
 
-  // Check if the user sent the last email in the thread
+  const threadMessagesForLLM = buildThreadStatusMessagesForLLM(sortedMessages);
+
   const lastMessage = sortedMessages.at(-1);
   const userSentLastEmail = lastMessage
-    ? provider.isSentMessage(lastMessage)
+    ? isSentByUser({
+        message: lastMessage,
+        userEmails: [emailAccount.email, ...sendAsEmails],
+        provider,
+      })
     : false;
 
   const { status, rationale } = await aiDetermineThreadStatus({
@@ -74,6 +91,7 @@ export async function determineConversationStatus({
     threadMessages: threadMessagesForLLM,
     modelType,
     userSentLastEmail,
+    conversationRules,
   });
 
   logger.info("AI determined thread status", {
@@ -100,6 +118,22 @@ export async function determineConversationStatus({
     };
   }
 
+  // Status rules are matched together through one meta rule, so each status
+  // rule's own static conditions and sender exclusions are enforced here,
+  // once the status is known.
+  if (await messageFailsStatusRuleConditions(rule, message)) {
+    logger.info(
+      "Message does not meet the determined status rule's conditions",
+      {
+        status,
+      },
+    );
+    return {
+      rule: null,
+      reason: `Conversation status determined as ${status}, but the message does not meet that rule's conditions`,
+    };
+  }
+
   return {
     rule,
     reason: rationale,
@@ -117,21 +151,26 @@ export async function updateThreadTrackers({
   threadId: string;
   messageId: string;
   sentAt: Date;
-  status: SystemType;
+  // null resolves the thread's trackers without starting a new one
+  status: SystemType | null;
 }) {
   // Resolve all existing trackers for this thread
-  await prisma.threadTracker.updateMany({
-    where: {
-      emailAccountId,
-      threadId,
-      resolved: false,
-    },
-    data: {
-      resolved: true,
-    },
-  });
+  await withPrismaRetry(
+    () =>
+      prisma.threadTracker.updateMany({
+        where: {
+          emailAccountId,
+          threadId,
+          resolved: false,
+        },
+        data: {
+          resolved: true,
+        },
+      }),
+    { logger },
+  );
 
-  const getTrackerType = (status: SystemType) => {
+  const getTrackerType = (status: SystemType | null) => {
     if (status === SystemType.TO_REPLY) return ThreadTrackerType.NEEDS_REPLY;
     if (status === SystemType.AWAITING_REPLY) return ThreadTrackerType.AWAITING;
 
@@ -160,4 +199,61 @@ export async function updateThreadTrackers({
       },
     });
   }
+}
+
+export type StatusRuleConditions = Pick<
+  RuleWithActions,
+  | "groupId"
+  | "from"
+  | "to"
+  | "subject"
+  | "body"
+  | "instructions"
+  | "conditionalOperator"
+>;
+
+// Checks a status rule's own static conditions and learned-pattern
+// exclusions. Its AI instructions are left to the status classifier.
+export async function messageFailsStatusRuleConditions(
+  rule: StatusRuleConditions,
+  message: ParsedMessage,
+) {
+  return (
+    failsStaticConditions(rule, message) ||
+    (await isSenderExcludedFromRule(rule, message))
+  );
+}
+
+async function isSenderExcludedFromRule(
+  rule: StatusRuleConditions,
+  message: ParsedMessage,
+) {
+  if (!rule.groupId) return false;
+
+  const groupItems = await prisma.groupItem.findMany({
+    where: { groupId: rule.groupId },
+    select: {
+      type: true,
+      value: true,
+      exclude: true,
+      source: true,
+      updatedAt: true,
+    },
+  });
+
+  return !!findExcludingGroupItem(message.headers, groupItems);
+}
+
+function failsStaticConditions(
+  rule: StatusRuleConditions,
+  message: ParsedMessage,
+) {
+  if (!getConditionTypes(rule).STATIC) return false;
+
+  const { matched, potentialAiMatch } = evaluateRuleConditions({
+    rule,
+    message,
+    logger,
+  });
+  return !matched && !potentialAiMatch;
 }

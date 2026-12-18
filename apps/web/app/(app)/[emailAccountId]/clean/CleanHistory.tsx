@@ -2,11 +2,13 @@
 
 import useSWR from "swr";
 import Link from "next/link";
+import { Plural, Trans } from "@lingui/react/macro";
 import type { CleanHistoryResponse } from "@/app/api/clean/history/route";
 import { LoadingContent } from "@/components/LoadingContent";
 import { formatDateSimple } from "@/utils/date";
 import { useAccount } from "@/providers/EmailAccountProvider";
 import { prefixPath } from "@/utils/path";
+import { MutedText } from "@/components/Typography";
 
 export function CleanHistory() {
   const { emailAccountId } = useAccount();
@@ -29,17 +31,21 @@ export function CleanHistory() {
                     {formatDateSimple(new Date(job.createdAt))}
                   </h4>
                 </div>
-                <p className="text-sm text-muted-foreground">
-                  {job._count.threads} emails processed
-                </p>
+                <MutedText>
+                  <Plural
+                    value={job._count.threads}
+                    one="# email processed"
+                    other="# emails processed"
+                  />
+                </MutedText>
               </div>
             </Link>
           ))}
         </div>
       ) : (
-        <div className="p-4 text-center text-sm text-muted-foreground">
-          No history yet
-        </div>
+        <MutedText className="p-4 text-center">
+          <Trans>No history yet</Trans>
+        </MutedText>
       )}
     </LoadingContent>
   );

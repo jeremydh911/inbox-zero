@@ -1,96 +1,110 @@
 import type { OutlookClient } from "@/utils/outlook/client";
-import { createScopedLogger } from "@/utils/logger";
-import { withOutlookRetry } from "@/utils/outlook/retry";
+import { withMicrosoftGraphWriteRetry } from "@/utils/outlook/retry";
+import {
+  listThreadMessages,
+  OutlookThreadPaginationError,
+  processThreadMessagesFallback,
+  runThreadMessageMutation,
+} from "@/utils/outlook/thread-helpers";
+import type { Logger } from "@/utils/logger";
 
-const logger = createScopedLogger("outlook/spam");
+export async function markSpam(
+  client: OutlookClient,
+  threadId: string,
+  logger: Logger,
+) {
+  await moveThreadToSpamState({
+    client,
+    threadId,
+    destinationId: "junkemail",
+    logger,
+    failureMessage: "Failed to move message to spam",
+    noMessagesMessage:
+      "No messages found for conversationId, skipping spam move",
+  });
+}
 
-export async function markSpam(client: OutlookClient, threadId: string) {
+export async function markNotSpam(
+  client: OutlookClient,
+  threadId: string,
+  logger: Logger,
+) {
+  await moveThreadToSpamState({
+    client,
+    threadId,
+    destinationId: "inbox",
+    logger,
+    failureMessage: "Failed to move message out of spam",
+    noMessagesMessage:
+      "No messages found for conversationId, skipping not-spam move",
+  });
+}
+
+async function moveThreadToSpamState({
+  client,
+  threadId,
+  destinationId,
+  logger,
+  failureMessage,
+  noMessagesMessage,
+}: {
+  client: OutlookClient;
+  threadId: string;
+  destinationId: "inbox" | "junkemail";
+  logger: Logger;
+  failureMessage: string;
+  noMessagesMessage: string;
+}) {
   try {
-    // In Outlook, marking as spam is moving to the Junk Email folder
-    // We need to move each message in the thread individually
-    // Escape single quotes in threadId for the filter
-    const escapedThreadId = threadId.replace(/'/g, "''");
-    const messages = await client
-      .getClient()
-      .api("/me/messages")
-      .filter(`conversationId eq '${escapedThreadId}'`)
-      .get();
-
-    // Move each message in the thread to the junk email folder
-    const movePromises = messages.value.map(async (message: { id: string }) => {
-      try {
-        return await withOutlookRetry(() =>
-          client.getClient().api(`/me/messages/${message.id}/move`).post({
-            destinationId: "junkemail",
-          }),
-        );
-      } catch (error) {
-        // Log the error but don't fail the entire operation
-        logger.warn("Failed to move message to spam", {
-          messageId: message.id,
-          threadId,
-          error: error instanceof Error ? error.message : error,
-        });
-        return null;
-      }
+    const messages = await listThreadMessages({
+      client,
+      threadId,
+      select: "id",
+      logger,
     });
 
-    await Promise.allSettled(movePromises);
+    await runThreadMessageMutation({
+      messageIds: messages.map((message) => message.id),
+      threadId,
+      logger,
+      messageHandler: (messageId) =>
+        withMicrosoftGraphWriteRetry(
+          () =>
+            client.getClient().api(`/me/messages/${messageId}/move`).post({
+              destinationId,
+            }),
+          logger,
+        ),
+      failureMessage,
+      continueOnError: true,
+      throwIfAllFail: true,
+    });
   } catch (error) {
-    // If the filter fails, try a different approach
+    if (error instanceof OutlookThreadPaginationError) throw error;
     logger.warn("Filter failed, trying alternative approach", {
       threadId,
       error,
     });
 
     try {
-      // Try to get messages by conversationId using a different endpoint
-      const messages = await client
-        .getClient()
-        .api("/me/messages")
-        .select("id")
-        .get();
-
-      // Filter messages by conversationId manually
-      const threadMessages = messages.value.filter(
-        (message: { conversationId: string }) =>
-          message.conversationId === threadId,
-      );
-
-      if (threadMessages.length > 0) {
-        // Move each message in the thread to the junk email folder
-        const movePromises = threadMessages.map(
-          async (message: { id: string }) => {
-            try {
-              return await withOutlookRetry(() =>
-                client.getClient().api(`/me/messages/${message.id}/move`).post({
-                  destinationId: "junkemail",
-                }),
-              );
-            } catch (moveError) {
-              // Log the error but don't fail the entire operation
-              logger.warn("Failed to move message to spam", {
-                messageId: message.id,
-                threadId,
-                error:
-                  moveError instanceof Error ? moveError.message : moveError,
-              });
-              return null;
-            }
-          },
-        );
-
-        await Promise.allSettled(movePromises);
-      } else {
-        // If no messages found, try treating threadId as a messageId
-        await withOutlookRetry(() =>
-          client.getClient().api(`/me/messages/${threadId}/move`).post({
-            destinationId: "junkemail",
-          }),
-        );
-      }
+      await processThreadMessagesFallback({
+        client,
+        threadId,
+        logger,
+        messageHandler: (messageId) =>
+          withMicrosoftGraphWriteRetry(
+            () =>
+              client
+                .getClient()
+                .api(`/me/messages/${messageId}/move`)
+                .post({ destinationId }),
+            logger,
+          ),
+        noMessagesMessage,
+        throwIfAllFail: true,
+      });
     } catch (directError) {
-      logger.error("Failed to mark message as spam", {
+      logger.error(failureMessage, {
         threadId,
         error: directError,
       });

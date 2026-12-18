@@ -3,8 +3,7 @@
 import useSWR, { type KeyedMutator } from "swr";
 import sortBy from "lodash/sortBy";
 import groupBy from "lodash/groupBy";
-import Link from "next/link";
-import { PlusIcon, ExternalLinkIcon, TrashIcon } from "lucide-react";
+import { PlusIcon, TrashIcon, Undo2Icon } from "lucide-react";
 import {
   useState,
   useCallback,
@@ -12,7 +11,9 @@ import {
   type SetStateAction,
 } from "react";
 import { type SubmitHandler, useForm } from "react-hook-form";
-import { capitalCase } from "capital-case";
+import { msg } from "@lingui/core/macro";
+import type { MessageDescriptor } from "@lingui/core";
+import { Trans, useLingui } from "@lingui/react/macro";
 import { toastSuccess, toastError } from "@/components/Toast";
 import type { GroupItemsResponse } from "@/app/api/user/group/[groupId]/items/route";
 import { LoadingContent } from "@/components/LoadingContent";
@@ -26,12 +27,12 @@ import {
   TableHeader,
   TableHead,
 } from "@/components/ui/table";
-import { MessageText } from "@/components/Typography";
+import { MessageText, MutedText } from "@/components/Typography";
 import {
   addGroupItemAction,
   deleteGroupItemAction,
 } from "@/utils/actions/group";
-import { GroupItemType } from "@/generated/prisma/enums";
+import { GroupItemSource, GroupItemType } from "@/generated/prisma/enums";
 import type { GroupItem } from "@/generated/prisma/client";
 import { Input } from "@/components/Input";
 import { Select } from "@/components/Select";
@@ -44,7 +45,6 @@ import { Badge } from "@/components/ui/badge";
 import { formatShortDate } from "@/utils/date";
 import { Tooltip } from "@/components/Tooltip";
 import { useAccount } from "@/providers/EmailAccountProvider";
-import { prefixPath } from "@/utils/path";
 import { Toggle } from "@/components/Toggle";
 import { ErrorBoundary } from "@/components/ErrorBoundary";
 
@@ -57,7 +57,6 @@ export function ViewLearnedPatterns({ groupId }: { groupId: string }) {
 }
 
 function ViewGroupInner({ groupId }: { groupId: string }) {
-  const { emailAccountId } = useAccount();
   const { data, isLoading, error, mutate } = useSWR<GroupItemsResponse>(
     `/api/user/group/${groupId}/items`,
   );
@@ -94,23 +93,8 @@ function ViewGroupInner({ groupId }: { groupId: string }) {
                 onClick={() => setShowAddItem(true)}
               >
                 <PlusIcon className="mr-2 h-4 w-4" />
-                Add pattern
+                <Trans>Add pattern</Trans>
               </Button>
-
-              {!!group?.items?.length && (
-                <Button variant="outline" size="sm" asChild>
-                  <Link
-                    href={prefixPath(
-                      emailAccountId,
-                      `/assistant/group/${groupId}/examples`,
-                    )}
-                    target="_blank"
-                  >
-                    <ExternalLinkIcon className="mr-2 size-4" />
-                    Matches
-                  </Link>
-                </Button>
-              )}
             </div>
           </div>
         )}
@@ -126,7 +110,7 @@ function ViewGroupInner({ groupId }: { groupId: string }) {
               <GroupItems items={group.items} mutate={mutate} />
             ) : (
               <MessageText className="my-4 px-4">
-                No learned patterns yet
+                <Trans>No learned patterns yet</Trans>
               </MessageText>
             ))}
         </LoadingContent>
@@ -145,6 +129,7 @@ const AddGroupItemForm = ({
   setShowAddItem: Dispatch<SetStateAction<boolean>>;
 }) => {
   const { emailAccountId } = useAccount();
+  const { t } = useLingui();
   const [exclude, setExclude] = useState(false);
 
   const {
@@ -168,15 +153,15 @@ const AddGroupItemForm = ({
       });
       if (result?.serverError) {
         toastError({
-          description: `Failed to add pattern. ${result.serverError || ""}`,
+          description: t`Failed to add pattern. ${result.serverError || ""}`,
         });
       } else {
-        toastSuccess({ description: "Pattern added!" });
+        toastSuccess({ description: t`Pattern added!` });
       }
       mutate();
       onClose();
     },
-    [mutate, onClose, emailAccountId, exclude],
+    [mutate, onClose, emailAccountId, exclude, t],
   );
 
   const handleKeyDown = useCallback(
@@ -192,12 +177,12 @@ const AddGroupItemForm = ({
 
   return (
     <div onKeyDown={handleKeyDown}>
-      <div className="flex gap-2">
+      <div className="flex flex-col gap-2 sm:flex-row">
         <Select
           label=""
           options={[
-            { label: "From", value: GroupItemType.FROM },
-            { label: "Subject", value: GroupItemType.SUBJECT },
+            { label: t`From`, value: GroupItemType.FROM },
+            { label: t`Subject`, value: GroupItemType.SUBJECT },
           ]}
           {...register("type", { required: true })}
           error={errors.type}
@@ -206,7 +191,7 @@ const AddGroupItemForm = ({
           <Input
             type="text"
             name="value"
-            placeholder="e.g. hello@company.com"
+            placeholder={t`e.g. hello@company.com`}
             registerProps={register("value", { required: true })}
             error={errors.value}
           />
@@ -220,10 +205,10 @@ const AddGroupItemForm = ({
               handleSubmit(onSubmit)();
             }}
           >
-            Add
+            <Trans>Add</Trans>
           </Button>
           <Button variant="outline" size="sm" onClick={onClose}>
-            Cancel
+            <Trans>Cancel</Trans>
           </Button>
         </div>
       </div>
@@ -231,8 +216,8 @@ const AddGroupItemForm = ({
       <div className="mt-4 flex justify-end">
         <Toggle
           name="exclude"
-          tooltipText="When enabled, never match this pattern."
-          label="Exclude"
+          tooltipText={t`When enabled, never match this pattern.`}
+          label={t`Exclude`}
           enabled={exclude}
           onChange={setExclude}
         />
@@ -257,8 +242,10 @@ function GroupItems({
       <GroupItemList
         title={
           <div className="flex items-center gap-x-1.5">
-            When these patterns are encountered, the rule will automatically
-            match:
+            <Trans>
+              When these patterns are encountered, the rule will automatically
+              match:
+            </Trans>
           </div>
         }
         items={groupedByStatus.include || []}
@@ -268,7 +255,9 @@ function GroupItems({
         <GroupItemList
           title={
             <div className="flex items-center gap-x-1.5">
-              When these patterns are encountered, the rule will never match:
+              <Trans>
+                When these patterns are encountered, the rule will never match:
+              </Trans>
             </div>
           }
           items={groupedByStatus.exclude || []}
@@ -289,6 +278,7 @@ function GroupItemList({
   mutate: KeyedMutator<GroupItemsResponse>;
 }) {
   const { emailAccountId } = useAccount();
+  const { t, i18n } = useLingui();
 
   return (
     <Table>
@@ -305,6 +295,8 @@ function GroupItemList({
           const twoMinutesAgo = new Date(Date.now() - 1000 * 60 * 2);
           const isCreatedRecently = new Date(item.createdAt) > twoMinutesAgo;
           const isUpdatedRecently = new Date(item.updatedAt) > twoMinutesAgo;
+          const isLearnedFromLabelRemoval =
+            item.exclude && item.source === GroupItemSource.LABEL_REMOVED;
 
           return (
             <TableRow key={item.id}>
@@ -313,42 +305,63 @@ function GroupItemList({
                   {isCreatedRecently ||
                     (isUpdatedRecently && (
                       <Badge variant="green" className="mr-1">
-                        {isCreatedRecently ? "New!" : "Updated"}
+                        {isCreatedRecently ? t`New!` : t`Updated`}
                       </Badge>
                     ))}
 
-                  <div className="text-wrap break-words">
+                  <div className="break-all">
                     <GroupItemDisplay item={item} />
+                    {isLearnedFromLabelRemoval && (
+                      <Badge variant="muted" size="sm" className="ml-2">
+                        <Trans>Learned from label removal</Trans>
+                      </Badge>
+                    )}
                   </div>
                 </div>
               </TableCell>
               <TableCell className="flex items-center justify-end gap-4 py-2 text-right">
-                <Tooltip content="Date added">
-                  <span className="text-sm text-muted-foreground">
-                    {formatShortDate(new Date(item.createdAt))}
-                  </span>
+                <Tooltip content={t`Date added`}>
+                  <MutedText className="hidden sm:block">
+                    {formatShortDate(new Date(item.createdAt), {
+                      locale: i18n.locale,
+                    })}
+                  </MutedText>
                 </Tooltip>
 
                 <Button
                   variant="outline"
-                  size="icon"
+                  size={isLearnedFromLabelRemoval ? "sm" : "icon"}
+                  aria-label={
+                    isLearnedFromLabelRemoval
+                      ? t`Undo exclusion for ${item.value}`
+                      : t`Remove ${item.value}`
+                  }
                   onClick={async () => {
                     const result = await deleteGroupItemAction(emailAccountId, {
                       id: item.id,
                     });
                     if (result?.serverError) {
                       toastError({
-                        description: `Failed to remove ${item.value}. ${result.serverError || ""}`,
+                        description: t`Failed to remove ${item.value}. ${result.serverError || ""}`,
                       });
                     } else {
                       toastSuccess({
-                        description: "Removed learned pattern!",
+                        description: isLearnedFromLabelRemoval
+                          ? t`The rule can match ${item.value} again`
+                          : t`Removed learned pattern!`,
                       });
                       mutate();
                     }
                   }}
                 >
-                  <TrashIcon className="size-4" />
+                  {isLearnedFromLabelRemoval ? (
+                    <>
+                      <Undo2Icon className="mr-1.5 size-4" />
+                      <Trans>Undo</Trans>
+                    </>
+                  ) : (
+                    <TrashIcon className="size-4" />
+                  )}
                 </Button>
               </TableCell>
             </TableRow>
@@ -358,7 +371,9 @@ function GroupItemList({
         {items.length === 0 && (
           <TableRow>
             <TableCell colSpan={3}>
-              <MessageText>No items</MessageText>
+              <MessageText>
+                <Trans>No items</Trans>
+              </MessageText>
             </TableCell>
           </TableRow>
         )}
@@ -372,17 +387,25 @@ export function GroupItemDisplay({
 }: {
   item: Pick<GroupItem, "type" | "value" | "exclude">;
 }) {
+  const { i18n } = useLingui();
+
   return (
     <>
       {item.exclude && (
         <Badge variant="destructive" className="mr-2">
-          Exclude
+          <Trans>Exclude</Trans>
         </Badge>
       )}
       <Badge variant="secondary" className="mr-2">
-        {capitalCase(item.type)}
+        {i18n._(GROUP_ITEM_TYPE_LABELS[item.type])}
       </Badge>
       {item.value}
     </>
   );
 }
+
+const GROUP_ITEM_TYPE_LABELS: Record<GroupItemType, MessageDescriptor> = {
+  FROM: msg`From`,
+  SUBJECT: msg`Subject`,
+  BODY: msg`Body`,
+};

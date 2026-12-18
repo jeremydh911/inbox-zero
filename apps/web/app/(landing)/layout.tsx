@@ -1,4 +1,8 @@
-import { LemonScript } from "@/utils/scripts/lemon";
+import { Suspense } from "react";
+import {
+  ConversionAnalyticsScript,
+  ConversionQueryParamEvents,
+} from "@/components/ConversionAnalytics";
 
 export default async function LandingLayout({
   children,
@@ -8,7 +12,10 @@ export default async function LandingLayout({
   return (
     <>
       {children}
-      <LemonScript />
+      <Suspense>
+        <ConversionQueryParamEvents />
+      </Suspense>
+      <ConversionAnalyticsScript />
     </>
   );
 }

@@ -3,12 +3,15 @@
 import { useState, useMemo, useCallback, useEffect } from "react";
 import type { DateRange } from "react-day-picker";
 import { subDays } from "date-fns/subDays";
+import { msg } from "@lingui/core/macro";
+import { Trans, useLingui } from "@lingui/react/macro";
 import { EmailAnalytics } from "@/app/(app)/[emailAccountId]/stats/EmailAnalytics";
 import { StatsSummary } from "@/app/(app)/[emailAccountId]/stats/StatsSummary";
 import { StatsOnboarding } from "@/app/(app)/[emailAccountId]/stats/StatsOnboarding";
 import { useStatLoader } from "@/providers/StatLoaderProvider";
 import { EmailActionsAnalytics } from "@/app/(app)/[emailAccountId]/stats/EmailActionsAnalytics";
 import { RuleStatsChart } from "./RuleStatsChart";
+import { ResponseTimeAnalytics } from "./ResponseTimeAnalytics";
 import { PageHeading } from "@/components/Typography";
 import { PageWrapper } from "@/components/PageWrapper";
 import { useOrgAccess } from "@/hooks/useOrgAccess";
@@ -17,6 +20,10 @@ import { ActionBar } from "@/app/(app)/[emailAccountId]/stats/ActionBar";
 import { DetailedStatsFilter } from "@/app/(app)/[emailAccountId]/stats/DetailedStatsFilter";
 import { LayoutGrid } from "lucide-react";
 import { DatePickerWithRange } from "@/components/DatePickerWithRange";
+import { StatsRateLimitNotice } from "@/components/StatsRateLimitNotice";
+import { ErrorBoundary } from "@/components/ErrorBoundary";
+import { CardBasic } from "@/components/ui/card";
+import { useProductAnalytics } from "@/hooks/useProductAnalytics";
 
 const selectOptions = [
   { label: "Last week", value: "7" },
@@ -27,7 +34,16 @@ const selectOptions = [
 ];
 const defaultSelected = selectOptions[1];
 
+const groupByLabels = {
+  day: msg`Group by day`,
+  week: msg`Group by week`,
+  month: msg`Group by month`,
+  year: msg`Group by year`,
+};
+
 export function Stats() {
+  const { t, i18n } = useLingui();
+  const analytics = useProductAnalytics("analytics");
   const [dateDropdown, setDateDropdown] = useState<string>(
     defaultSelected.label,
   );
@@ -47,6 +63,10 @@ export function Stats() {
   const onSetDateDropdown = useCallback(
     (option: { label: string; value: string }) => {
       const { label, value } = option;
+      analytics.captureAction("analytics_date_range_changed", {
+        range_label: label,
+        range_days: Number.parseInt(value),
+      });
       setDateDropdown(label);
 
       if (value === "7") {
@@ -57,7 +77,7 @@ export function Stats() {
         setPeriod("month");
       }
     },
-    [period],
+    [analytics, period],
   );
 
   const { isLoading, onLoad } = useStatLoader();
@@ -65,14 +85,15 @@ export function Stats() {
   useEffect(() => {
     // Skip stat loading when viewing someone else's account
     if (isAccountOwner) {
-      onLoad({ loadBefore: false, showToast: false });
+      onLoad({ loadBefore: false, showToast: false }).catch(() => undefined);
     }
   }, [onLoad, isAccountOwner]);
 
+  const accountName = accountInfo?.name;
   const title =
-    !isAccountOwner && accountInfo?.name
-      ? `Analytics for ${accountInfo.name}`
-      : "Analytics";
+    !isAccountOwner && accountName
+      ? t`Analytics for ${accountName}`
+      : t`Analytics`;
 
   return (
     <PageWrapper>
@@ -86,49 +107,96 @@ export function Stats() {
           onSetDateDropdown={onSetDateDropdown}
         />
         <DetailedStatsFilter
-          label={`Group by ${period}`}
+          label={i18n._(groupByLabels[period])}
           icon={<LayoutGrid className="mr-2 h-4 w-4" />}
           columns={[
             {
-              label: "Day",
+              label: t`Day`,
               checked: period === "day",
-              setChecked: () => setPeriod("day"),
+              setChecked: () => {
+                analytics.captureAction("analytics_grouping_changed", {
+                  period: "day",
+                });
+                setPeriod("day");
+              },
             },
             {
-              label: "Week",
+              label: t`Week`,
               checked: period === "week",
-              setChecked: () => setPeriod("week"),
+              setChecked: () => {
+                analytics.captureAction("analytics_grouping_changed", {
+                  period: "week",
+                });
+                setPeriod("week");
+              },
             },
             {
-              label: "Month",
+              label: t`Month`,
               checked: period === "month",
-              setChecked: () => setPeriod("month"),
+              setChecked: () => {
+                analytics.captureAction("analytics_grouping_changed", {
+                  period: "month",
+                });
+                setPeriod("month");
+              },
             },
             {
-              label: "Year",
+              label: t`Year`,
               checked: period === "year",
-              setChecked: () => setPeriod("year"),
+              setChecked: () => {
+                analytics.captureAction("analytics_grouping_changed", {
+                  period: "year",
+                });
+                setPeriod("year");
+              },
             },
           ]}
         />
       </ActionBar>
+      <StatsRateLimitNotice className="mt-2 sm:mt-4" />
       <div className="grid gap-2 sm:gap-4 mt-2 sm:mt-4">
-        <StatsSummary
-          dateRange={dateRange}
-          refreshInterval={refreshInterval}
-          period={period}
-        />
-        <EmailAnalytics
-          dateRange={dateRange}
-          refreshInterval={refreshInterval}
-        />
-        <RuleStatsChart
-          dateRange={dateRange}
-          title="Assistant processed emails"
-        />
-        {isAccountOwner && <EmailActionsAnalytics />}
+        <ErrorBoundary fallback={<SectionError title={t`Summary`} />}>
+          <StatsSummary
+            dateRange={dateRange}
+            refreshInterval={refreshInterval}
+            period={period}
+          />
+        </ErrorBoundary>
+        <ErrorBoundary fallback={<SectionError title={t`Email Analytics`} />}>
+          <EmailAnalytics
+            dateRange={dateRange}
+            refreshInterval={refreshInterval}
+          />
+        </ErrorBoundary>
+        <ErrorBoundary fallback={<SectionError title={t`Response Time`} />}>
+          <ResponseTimeAnalytics
+            dateRange={dateRange}
+            refreshInterval={refreshInterval}
+          />
+        </ErrorBoundary>
+        <ErrorBoundary fallback={<SectionError title={t`Rule Stats`} />}>
+          <RuleStatsChart
+            dateRange={dateRange}
+            title={t`Assistant processed emails`}
+          />
+        </ErrorBoundary>
+        {isAccountOwner && (
+          <ErrorBoundary fallback={<SectionError title={t`Email Actions`} />}>
+            <EmailActionsAnalytics />
+          </ErrorBoundary>
+        )}
       </div>
       <StatsOnboarding />
     </PageWrapper>
+  );
+}
+
+function SectionError({ title }: { title: string }) {
+  return (
+    <CardBasic>
+      <p className="text-muted-foreground">
+        <Trans>Unable to load {title}. Please try refreshing the page.</Trans>
+      </p>
+    </CardBasic>
   );
 }

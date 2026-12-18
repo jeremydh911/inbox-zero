@@ -1,33 +1,120 @@
+import { CALENDAR_INVITATION_LIMITS } from "@/utils/calendar/invitations/constants";
 import type { gmail_v1 } from "@googleapis/gmail";
 import {
-  type BatchError,
   type MessageWithPayload,
   type ParsedMessage,
   type ThreadWithPayloadMessages,
-  isBatchError,
   isDefined,
 } from "@/utils/types";
-import { getBatch } from "@/utils/gmail/batch";
-import { extractDomainFromEmail } from "@/utils/email";
-import { createScopedLogger } from "@/utils/logger";
-import { sleep } from "@/utils/sleep";
+import { getBatchWithRetry } from "@/utils/gmail/batch-with-retry";
+import { getSearchTermForSender } from "@/utils/email";
 import { getAccessTokenFromClient } from "@/utils/gmail/client";
 import { GmailLabel } from "@/utils/gmail/label";
 import { isIgnoredSender } from "@/utils/filter-ignored-senders";
 import parse from "gmail-api-parse-message";
-import type { EmailProvider } from "@/utils/email/types";
 import { withGmailRetry } from "@/utils/gmail/retry";
-
-const logger = createScopedLogger("gmail/message");
+import type { Logger } from "@/utils/logger";
+import {
+  extractHtmlContentIds,
+  isEmbeddedInlineAttachment,
+} from "@/utils/attachments/inline";
+import { getEmbeddedGmailAttachmentDescriptors } from "./attachment";
+import { gmailMessageBodies } from "./message-bodies";
 
 export function parseMessage(
   message: MessageWithPayload,
+  options?: { includeCalendarContent?: boolean },
 ): ParsedMessage & { subject: string; date: string } {
-  const parsed = parse(message) as ParsedMessage;
+  // gmail-api-parse-message decodes every text part and keeps only the last.
+  // Hide the text first so that decode does not run twice.
+  const textBodies = collectTextBodies(message.payload);
+  const hiddenText: { body: gmail_v1.Schema$MessagePartBody; data: string }[] =
+    [];
+  let parsed: ParsedMessage;
+  try {
+    for (const body of textBodies) {
+      const data = body.data;
+      if (!data) continue;
+      hiddenText.push({ body, data });
+      body.data = undefined;
+    }
+    parsed = parse(message) as ParsedMessage;
+  } finally {
+    restoreTextBodies(hiddenText);
+  }
+  if (message.payload) {
+    const bodies = gmailMessageBodies(message.payload, message.snippet);
+    parsed.textHtml = bodies.html;
+    parsed.textPlain = bodies.plain;
+  }
+  const calendarParts = getCalendarParts(message.payload);
+  const calendarData =
+    calendarParts.length === 1 ? calendarParts[0].body?.data : undefined;
+  const parts = [
+    ...(parsed.attachments ?? []),
+    ...(parsed.inline ?? []),
+  ].filter((part) => part.attachmentId);
+  parts.push(...getEmbeddedGmailAttachmentDescriptors(message.payload));
+  let htmlContentIds: Set<string> | undefined;
+  const isInline = (
+    attachment: NonNullable<ParsedMessage["attachments"]>[number],
+  ) => {
+    const inline = hasInlineDisposition(attachment);
+    if (!inline) return false;
+    if (!htmlContentIds && parsed.textHtml) {
+      htmlContentIds = extractHtmlContentIds(parsed.textHtml);
+    }
+    return isEmbeddedInlineAttachment({
+      inline,
+      mimeType: attachment.mimeType,
+      contentId: attachment.headers["content-id"],
+      html: parsed.textHtml,
+      text: parsed.textPlain,
+      htmlContentIds,
+    });
+  };
+  const inlineAttachments = parts.filter(isInline);
+  const attachments = parts
+    .filter((attachment) => !isInline(attachment))
+    .map((attachment) => {
+      if (
+        !attachment.headers["content-disposition"] &&
+        attachment.headers["content-id"]
+      ) {
+        return {
+          ...attachment,
+          headers: {
+            ...attachment.headers,
+            "content-disposition": "inline",
+          },
+        };
+      }
+      return attachment;
+    });
+
   return {
     ...parsed,
+    isMeetingInvitation: calendarParts.length
+      ? calendarParts.length === 1
+      : undefined,
+    calendarContent:
+      options?.includeCalendarContent &&
+      calendarData &&
+      calendarData.length <= CALENDAR_INVITATION_LIMITS.encoded
+        ? Buffer.from(calendarData, "base64").toString("utf8")
+        : undefined,
+    attachments: attachments.length ? attachments : undefined,
+    // Metadata-format messages carry no parts, only the top-level MIME type.
+    hasAttachment:
+      attachments.length > 0 ||
+      (!message.payload?.parts &&
+        message.payload?.mimeType === "multipart/mixed"),
     subject: parsed.headers?.subject || "",
     date: parsed.headers?.date || "",
+    inline: inlineAttachments,
+    // gmail-api-parse-message converts internalDate to a number, but our type expects string
+    internalDate:
+      parsed.internalDate != null ? String(parsed.internalDate) : null,
   };
 }
 
@@ -42,9 +129,9 @@ export function parseMessages(
   } = {},
 ) {
   const messages =
-    thread.messages?.map((message: MessageWithPayload) => {
-      return parseMessage(message);
-    }) || [];
+    thread.messages?.map((message: MessageWithPayload) =>
+      parseMessage(message),
+    ) || [];
 
   if (withoutIgnoredSenders || withoutDrafts) {
     const filteredMessages = messages.filter((message) => {
@@ -80,9 +167,21 @@ export async function getMessage(
   });
 }
 
+/** The message exactly as the server stores it, headers and MIME parts included. */
+export async function getRawMessage(
+  messageId: string,
+  gmail: gmail_v1.Gmail,
+): Promise<Buffer> {
+  const message = await withGmailRetry(() =>
+    gmail.users.messages.get({ userId: "me", id: messageId, format: "raw" }),
+  );
+  return Buffer.from(message.data.raw ?? "", "base64url");
+}
+
 export async function getMessageByRfc822Id(
   rfc822MessageId: string,
   gmail: gmail_v1.Gmail,
+  logger: Logger,
 ) {
   // Search for message using RFC822 Message-ID header
   // Remove any < > brackets if present
@@ -98,7 +197,7 @@ export async function getMessageByRfc822Id(
 
   const message = response.data.messages?.[0];
   if (!message?.id) {
-    logger.error("No message found for RFC822 Message-ID", {
+    logger.trace("No message found for RFC822 Message-ID", {
       rfc822MessageId,
     });
     return null;
@@ -110,100 +209,52 @@ export async function getMessageByRfc822Id(
 export async function getMessagesBatch({
   messageIds,
   accessToken,
+  batchUrl,
   retryCount = 0,
+  logger,
 }: {
   messageIds: string[];
   accessToken: string;
+  batchUrl?: string;
   retryCount?: number;
+  logger: Logger;
 }): Promise<ParsedMessage[]> {
-  if (!accessToken) throw new Error("No access token");
-
-  if (retryCount > 3) {
-    logger.error("Too many retries", { messageIds, retryCount });
-    return [];
-  }
   if (messageIds.length > 100) throw new Error("Too many messages. Max 100");
 
-  const batch: (MessageWithPayload | BatchError)[] = await getBatch(
-    messageIds,
-    "/gmail/v1/users/me/messages",
+  return getBatchWithRetry<MessageWithPayload, ParsedMessage>({
+    ids: messageIds,
+    endpoint: "/gmail/v1/users/me/messages",
     accessToken,
-  );
-
-  const missingMessageIds = new Set<string>();
-
-  if (batch.some((m) => isBatchError(m) && m.error.code === 401)) {
-    logger.error("Error fetching messages", { firstBatchItem: batch?.[0] });
-    throw new Error("Invalid access token");
-  }
-
-  const messages = batch
-    .map((message, i) => {
-      if (isBatchError(message)) {
-        logger.error("Error fetching message", {
-          code: message.error.code,
-          error: message.error.message,
-        });
-        missingMessageIds.add(messageIds[i]);
-        return;
-      }
-
-      return parseMessage(message as MessageWithPayload);
-    })
-    .filter(isDefined);
-
-  // if we errored, then try to refetch the missing messages
-  if (missingMessageIds.size > 0) {
-    logger.info("Missing messages", {
-      missingMessageIds: Array.from(missingMessageIds),
-    });
-    const nextRetryCount = retryCount + 1;
-    await sleep(1000 * nextRetryCount);
-    const missingMessages = await getMessagesBatch({
-      messageIds: Array.from(missingMessageIds),
-      accessToken,
-      retryCount: nextRetryCount,
-    });
-    return [...messages, ...missingMessages];
-  }
-
-  return messages;
+    batchUrl,
+    parse: (message) => parseMessage(message),
+    retryCount,
+    logger,
+  });
 }
 
 async function findPreviousEmailsWithSender(
-  client: EmailProvider,
+  gmail: gmail_v1.Gmail,
   options: {
     sender: string;
     dateInSeconds: number;
   },
 ) {
-  const beforeDate = new Date(options.dateInSeconds * 1000);
-  const [incomingEmails, outgoingEmails] = await Promise.all([
-    client.getMessagesWithPagination({
-      query: `from:${options.sender}`,
-      maxResults: 2,
-      before: beforeDate,
-    }),
-    client.getMessagesWithPagination({
-      query: `to:${options.sender}`,
-      maxResults: 2,
-      before: beforeDate,
-    }),
-  ]);
+  const beforeTimestamp = Math.floor(options.dateInSeconds);
+  const query = `(from:${options.sender} OR to:${options.sender}) before:${beforeTimestamp}`;
 
-  const allMessages = [
-    ...(incomingEmails.messages || []),
-    ...(outgoingEmails.messages || []),
-  ];
+  const response = await getMessages(gmail, {
+    query,
+    maxResults: 4,
+  });
 
-  return allMessages;
+  return response.messages || [];
 }
 
-export async function hasPreviousCommunicationWithSender(
-  client: EmailProvider,
+async function hasPreviousCommunicationWithSender(
+  gmail: gmail_v1.Gmail,
   options: { from: string; date: Date; messageId: string },
 ) {
-  const previousEmails = await findPreviousEmailsWithSender(client, {
+  const previousEmails = await findPreviousEmailsWithSender(gmail, {
     sender: options.from,
     dateInSeconds: +new Date(options.date) / 1000,
   });
@@ -215,36 +266,13 @@ export async function hasPreviousCommunicationWithSender(
   return hasPreviousEmail;
 }
 
-const PUBLIC_DOMAINS = new Set([
-  "gmail.com",
-  "yahoo.com",
-  "hotmail.com",
-  "outlook.com",
-  "aol.com",
-  "icloud.com",
-  "@me.com",
-  "protonmail.com",
-  "zoho.com",
-  "yandex.com",
-  "fastmail.com",
-  "gmx.com",
-  "@hey.com",
-]);
-
 export async function hasPreviousCommunicationsWithSenderOrDomain(
-  client: EmailProvider,
+  gmail: gmail_v1.Gmail,
   options: { from: string; date: Date; messageId: string },
 ) {
-  const domain = extractDomainFromEmail(options.from);
-  if (!domain) return hasPreviousCommunicationWithSender(client, options);
+  const searchTerm = getSearchTermForSender(options.from);
 
-  // For public email providers (gmail, yahoo, etc), search by full email address
-  // For company domains, search by domain to catch emails from different people at same company
-  const searchTerm = PUBLIC_DOMAINS.has(domain.toLowerCase())
-    ? options.from
-    : domain;
-
-  return hasPreviousCommunicationWithSender(client, {
+  return hasPreviousCommunicationWithSender(gmail, {
     ...options,
     from: searchTerm,
   });
@@ -261,6 +289,7 @@ export async function getMessages(
     maxResults?: number;
     pageToken?: string;
     labelIds?: string[];
+    includeSpamTrash?: boolean;
   },
 ): Promise<{
   messages: {
@@ -276,6 +305,7 @@ export async function getMessages(
       q: options.query,
       pageToken: options.pageToken,
       labelIds: options.labelIds,
+      includeSpamTrash: options.includeSpamTrash,
     }),
   );
 
@@ -291,15 +321,30 @@ function isMessage(
   return !!message.id && !!message.threadId;
 }
 
+function hasInlineDisposition(
+  attachment: NonNullable<ParsedMessage["attachments"]>[number],
+) {
+  const disposition = attachment.headers["content-disposition"]
+    ?.split(";", 1)[0]
+    ?.trim()
+    .toLowerCase();
+  return (
+    disposition === "inline" ||
+    (!disposition && Boolean(attachment.headers["content-id"]))
+  );
+}
+
 export async function queryBatchMessages(
   gmail: gmail_v1.Gmail,
   options: {
     query?: string;
     maxResults?: number;
     pageToken?: string;
+    logger: Logger;
   },
 ) {
   const { query, pageToken } = options;
+  const { logger } = options;
 
   const MAX_RESULTS = 20;
 
@@ -320,41 +365,60 @@ export async function queryBatchMessages(
   if (!messages.messages) return { messages: [], nextPageToken: undefined };
   const messageIds = messages.messages.map((m) => m.id).filter(isDefined);
   return {
-    messages: (await getMessagesBatch({ messageIds, accessToken })) || [],
+    messages:
+      (await getMessagesBatch({
+        messageIds,
+        accessToken,
+        logger,
+      })) || [],
     nextPageToken: messages.nextPageToken,
   };
 }
 
-// loops through multiple pages of messages
-export async function queryBatchMessagesPages(
+export async function getSentMessages(
   gmail: gmail_v1.Gmail,
-  {
-    query,
-    maxResults,
-  }: {
-    query: string;
-    maxResults: number;
-  },
+  logger: Logger,
+  maxResults = 20,
 ) {
-  const messages: ParsedMessage[] = [];
-  let nextPageToken: string | undefined;
-  do {
-    const { messages: pageMessages, nextPageToken: nextToken } =
-      await queryBatchMessages(gmail, {
-        query,
-        pageToken: nextPageToken,
-      });
-    messages.push(...pageMessages);
-    nextPageToken = nextToken || undefined;
-  } while (nextPageToken && messages.length < maxResults);
-
-  return messages;
-}
-
-export async function getSentMessages(gmail: gmail_v1.Gmail, maxResults = 20) {
   const messages = await queryBatchMessages(gmail, {
     query: "label:sent",
     maxResults,
+    logger,
   });
   return messages.messages;
+}
+
+function collectTextBodies(part?: gmail_v1.Schema$MessagePart | null) {
+  const bodies: gmail_v1.Schema$MessagePartBody[] = [];
+  const visit = (current?: gmail_v1.Schema$MessagePart | null) => {
+    if (!current) return;
+    const mime = current.mimeType?.toLowerCase() ?? "";
+    if (
+      current.body?.data &&
+      (mime.includes("text/html") || mime.includes("text/plain"))
+    ) {
+      bodies.push(current.body);
+    }
+    current.parts?.forEach(visit);
+  };
+  visit(part);
+  return bodies;
+}
+
+function restoreTextBodies(
+  hidden: { body: gmail_v1.Schema$MessagePartBody; data: string }[],
+) {
+  for (const item of hidden) item.body.data = item.data;
+}
+
+function getCalendarParts(
+  part: gmail_v1.Schema$MessagePart | undefined,
+): gmail_v1.Schema$MessagePart[] {
+  if (!part) return [];
+  const parts = part.mimeType?.toLowerCase() === "text/calendar" ? [part] : [];
+  for (const child of part.parts ?? []) {
+    parts.push(...getCalendarParts(child));
+    if (parts.length > 1) break;
+  }
+  return parts;
 }

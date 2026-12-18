@@ -1,8 +1,9 @@
 "use client";
 
+import { useLingui } from "@lingui/react/macro";
 import { useCallback } from "react";
 import { Toggle } from "@/components/Toggle";
-import { toastError, toastSuccess } from "@/components/Toast";
+import { toastSuccess } from "@/components/Toast";
 import { useAccount } from "@/providers/EmailAccountProvider";
 import { LoadingContent } from "@/components/LoadingContent";
 import { Skeleton } from "@/components/ui/skeleton";
@@ -10,9 +11,12 @@ import { SettingCard } from "@/components/SettingCard";
 import { useEmailAccountFull } from "@/hooks/useEmailAccountFull";
 import { useAction } from "next-safe-action/hooks";
 import { updateReferralSignatureAction } from "@/utils/actions/email-account";
+import { createSettingActionErrorHandler } from "@/utils/actions/error-handling";
 import { env } from "@/env";
+import { BRAND_NAME } from "@/utils/branding";
 
 export function ReferralSignatureSetting() {
+  const { t } = useLingui();
   const { data, isLoading, error, mutate } = useEmailAccountFull();
   const { emailAccountId } = useAccount();
 
@@ -21,17 +25,13 @@ export function ReferralSignatureSetting() {
     {
       onSuccess: () => {
         toastSuccess({
-          description: "Referral signature setting updated!",
+          description: t`Referral signature setting updated!`,
         });
       },
-      onError: (error) => {
-        mutate();
-        toastError({
-          description:
-            error.error.serverError ||
-            "Failed to update referral signature setting",
-        });
-      },
+      onError: createSettingActionErrorHandler({
+        mutate,
+        prefix: t`Failed to update referral signature setting`,
+      }),
       onSettled: () => {
         mutate();
       },
@@ -59,8 +59,8 @@ export function ReferralSignatureSetting() {
 
   return (
     <SettingCard
-      title="Include referral signature"
-      description="Add 'Drafted by Inbox Zero' with your referral link to emails we draft for you. Earn a month of credit for each person who signs up with your link."
+      title={t`Include referral signature`}
+      description={t`Add 'Drafted by ${BRAND_NAME}' with your referral link to emails we draft for you. Earn a month of credit for each person who signs up with your link.`}
       right={
         <LoadingContent
           loading={isLoading}

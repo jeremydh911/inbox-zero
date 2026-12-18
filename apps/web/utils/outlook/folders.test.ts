@@ -1,18 +1,158 @@
 import { describe, it, expect, vi, beforeEach } from "vitest";
+import { Client } from "@microsoft/microsoft-graph-client";
 import {
+  getOrCreateOutlookFolderIdByName,
   getOutlookFolderTree,
   getOutlookRootFolders,
   getOutlookChildFolders,
-  type OutlookFolder,
+  addOutlookSystemFolderTypes,
+  deleteOutlookFolder,
+  renameOutlookFolder,
 } from "./folders";
 import type { OutlookClient } from "./client";
+import { createTestLogger } from "@/__tests__/helpers";
 
-vi.mock("server-only", () => ({}));
+const logger = createTestLogger();
 
 // Mock the retry wrapper to just execute the function directly
 vi.mock("@/utils/outlook/retry", () => ({
-  withOutlookRetry: <T>(fn: () => Promise<T>) => fn(),
+  withMicrosoftGraphRetry: <T>(fn: () => Promise<T>) => fn(),
+  withMicrosoftGraphWriteRetry: <T>(fn: () => Promise<T>) => fn(),
 }));
+
+describe("Outlook folder mutations", () => {
+  it("renames the selected folder", async () => {
+    const patch = vi.fn().mockResolvedValue(undefined);
+    const api = vi.fn().mockReturnValue({ patch });
+    const client = {
+      getClient: () => ({ api }),
+    } as unknown as OutlookClient;
+
+    await renameOutlookFolder(client, "folder/id", "Projects", logger);
+
+    expect(api).toHaveBeenCalledWith("/me/mailFolders/folder%2Fid");
+    expect(patch).toHaveBeenCalledWith({ displayName: "Projects" });
+  });
+
+  it("deletes the selected folder", async () => {
+    const deleteFolder = vi.fn().mockResolvedValue(undefined);
+    const api = vi.fn().mockReturnValue({ delete: deleteFolder });
+    const client = {
+      getClient: () => ({ api }),
+    } as unknown as OutlookClient;
+
+    await deleteOutlookFolder(client, "folder/id", logger);
+
+    expect(api).toHaveBeenCalledWith("/me/mailFolders/folder%2Fid");
+    expect(deleteFolder).toHaveBeenCalledOnce();
+  });
+});
+
+describe("getOrCreateOutlookFolderIdByName", () => {
+  it.each([
+    "Bills & Receipts",
+    "Partner's Invoices",
+    "Ticket #42 + 50% / Q?",
+    "Reçus & Factures",
+  ])("finds the existing folder %s without breaking the Graph URL", async (name) => {
+    const { client, requests } = createGraphClient((request) =>
+      request.method === "GET"
+        ? Response.json({ value: [{ id: "existing-id", displayName: name }] })
+        : Response.json({ error: { code: "Unexpected" } }, { status: 500 }),
+    );
+
+    const id = await getOrCreateOutlookFolderIdByName(client, name, logger);
+
+    expect(id).toBe("existing-id");
+    expect(requests).toHaveLength(1);
+    const url = new URL(requests[0].url);
+    expect(url.hash).toBe("");
+    expect([...url.searchParams.keys()].sort()).toEqual([
+      "$filter",
+      "$select",
+      "$top",
+    ]);
+    expect(url.searchParams.get("$filter")).toBe(
+      `displayName eq '${name.replaceAll("'", "''")}'`,
+    );
+  });
+
+  it("uses the existing folder when creation reports it already exists", async () => {
+    const name = "Bills & Receipts";
+    const { client, requests } = createGraphClient((request) => {
+      if (request.method === "POST") {
+        return Response.json(
+          { error: { code: "ErrorFolderExists", message: "exists" } },
+          { status: 409 },
+        );
+      }
+      const url = new URL(request.url);
+      if (url.searchParams.has("$filter")) {
+        return Response.json({ value: [] });
+      }
+      if (!url.searchParams.has("$skiptoken")) {
+        return Response.json({
+          value: [
+            { id: "inbox-id", displayName: "Inbox" },
+            { id: "trailing-space-id", displayName: "Bills & Receipts " },
+          ],
+          "@odata.nextLink":
+            "https://graph.microsoft.com/v1.0/me/mailFolders?$skiptoken=page2",
+        });
+      }
+      return Response.json({
+        value: [{ id: "existing-id", displayName: "bills & receipts" }],
+      });
+    });
+
+    const id = await getOrCreateOutlookFolderIdByName(client, name, logger);
+
+    expect(id).toBe("existing-id");
+    expect(requests.map((request) => request.method)).toContain("POST");
+  });
+});
+
+describe("getOrCreateOutlookFolderIdByName conflict recovery", () => {
+  it("rethrows the original conflict when the fallback listing fails", async () => {
+    const { client } = createGraphClient((request) => {
+      if (request.method === "POST") {
+        return Response.json(
+          { error: { code: "ErrorFolderExists", message: "exists" } },
+          { status: 409 },
+        );
+      }
+      if (new URL(request.url).searchParams.has("$filter")) {
+        return Response.json({ value: [] });
+      }
+      return Response.json(
+        { error: { code: "ServiceUnavailable", message: "down" } },
+        { status: 503 },
+      );
+    });
+
+    await expect(
+      getOrCreateOutlookFolderIdByName(client, "Bills & Receipts", logger),
+    ).rejects.toMatchObject({ code: "ErrorFolderExists" });
+  });
+});
+
+function createGraphClient(handler: (request: Request) => Response) {
+  const requests: Request[] = [];
+  const graph = Client.initWithMiddleware({
+    middleware: {
+      execute: async (context) => {
+        const request = new Request(
+          context.request as string,
+          context.options as RequestInit,
+        );
+        requests.push(request);
+        context.response = handler(request);
+      },
+    },
+  });
+  const client = { getClient: () => graph } as unknown as OutlookClient;
+  return { client, requests };
+}
 
 function createMockClient(
   mockResponses: Record<string, { value: unknown[] }>,
@@ -76,7 +216,7 @@ describe("getOutlookFolderTree", () => {
       },
     });
 
-    const result = await getOutlookFolderTree(mockClient, 2);
+    const result = await getOutlookFolderTree(mockClient, 2, logger);
 
     expect(result).toHaveLength(1);
     expect(result[0].displayName).toBe("Inbox");
@@ -125,7 +265,7 @@ describe("getOutlookFolderTree", () => {
       },
     });
 
-    const result = await getOutlookFolderTree(mockClient, 6);
+    const result = await getOutlookFolderTree(mockClient, 6, logger);
 
     expect(result).toHaveLength(1);
     expect(result[0].displayName).toBe("Inbox");
@@ -177,7 +317,7 @@ describe("getOutlookFolderTree", () => {
       },
     });
 
-    const result = await getOutlookFolderTree(mockClient, 6);
+    const result = await getOutlookFolderTree(mockClient, 6, logger);
 
     expect(result).toHaveLength(2);
 
@@ -265,7 +405,7 @@ describe("getOutlookFolderTree", () => {
 
     // With maxDepth=3, should fetch root (1), level1's children (2),
     // but NOT level2's children (would be depth 3)
-    await getOutlookFolderTree(mockClient, 3);
+    await getOutlookFolderTree(mockClient, 3, logger);
 
     // Should NOT have called the API for level2's children
     const level2ChildCalls = apiCallTracker.filter((call) =>
@@ -288,7 +428,7 @@ describe("getOutlookFolderTree", () => {
       },
     });
 
-    const result = await getOutlookFolderTree(mockClient, 6);
+    const result = await getOutlookFolderTree(mockClient, 6, logger);
 
     expect(result).toHaveLength(1);
     expect(result[0].displayName).toBe("EmptyFolder");
@@ -353,7 +493,7 @@ describe("getOutlookFolderTree", () => {
       }),
     } as unknown as OutlookClient;
 
-    await getOutlookFolderTree(mockClient, 6);
+    await getOutlookFolderTree(mockClient, 6, logger);
 
     // Should NOT have fetched children for no-children-id
     const noChildrenCalls = apiCallTracker.filter((call) =>
@@ -382,11 +522,15 @@ describe("getOutlookRootFolders", () => {
             id: "folder-id",
             displayName: "TestFolder",
             childFolderCount: 1,
+            totalItemCount: 8,
+            unreadItemCount: 3,
             childFolders: [
               {
                 id: "child-id",
                 displayName: "ChildFolder",
                 childFolderCount: 0,
+                totalItemCount: 2,
+                unreadItemCount: 1,
                 childFolders: [],
               },
             ],
@@ -402,11 +546,15 @@ describe("getOutlookRootFolders", () => {
         id: "folder-id",
         displayName: "TestFolder",
         childFolderCount: 1,
+        totalItemCount: 8,
+        unreadItemCount: 3,
         childFolders: [
           {
             id: "child-id",
             displayName: "ChildFolder",
             childFolderCount: 0,
+            totalItemCount: 2,
+            unreadItemCount: 1,
             childFolders: [],
           },
         ],
@@ -436,8 +584,29 @@ describe("getOutlookRootFolders", () => {
         displayName: "",
         childFolderCount: 0,
         childFolders: [],
+        totalItemCount: 0,
+        unreadItemCount: 0,
       },
     ]);
+  });
+});
+
+describe("addOutlookSystemFolderTypes", () => {
+  it("marks well-known folders by id without relying on localized names", () => {
+    const [inbox, custom] = addOutlookSystemFolderTypes(
+      [
+        {
+          id: "inbox-id",
+          displayName: "Boîte de réception",
+          childFolders: [],
+        },
+        { id: "custom-id", displayName: "Projects", childFolders: [] },
+      ],
+      { inbox: "inbox-id" },
+    );
+
+    expect(inbox?.systemType).toBe("INBOX");
+    expect(custom?.systemType).toBeUndefined();
   });
 });
 

@@ -1,29 +1,21 @@
 import { describe, it, expect, vi, beforeEach } from "vitest";
 import { handleLoopsEvents } from "./loops-events";
-
-// Mock the Loops functions
-vi.mock("@inboxzero/loops", () => ({
-  createContact: vi.fn(),
-  completedTrial: vi.fn(),
-  startedTrial: vi.fn(),
-  cancelledPremium: vi.fn(),
-}));
-
-// Mock the logger
-vi.mock("@/utils/logger", () => ({
-  createScopedLogger: () => ({
-    info: vi.fn(),
-    warn: vi.fn(),
-    error: vi.fn(),
-  }),
-}));
-
+import { createTestLogger } from "@/__tests__/helpers";
 import {
   createContact,
   completedTrial,
   startedTrial,
   cancelledPremium,
 } from "@inboxzero/loops";
+
+const logger = createTestLogger();
+
+vi.mock("@inboxzero/loops", () => ({
+  createContact: vi.fn().mockResolvedValue({ success: true }),
+  completedTrial: vi.fn().mockResolvedValue(undefined),
+  startedTrial: vi.fn().mockResolvedValue(undefined),
+  cancelledPremium: vi.fn().mockResolvedValue(undefined),
+}));
 
 describe("handleLoopsEvents", () => {
   beforeEach(() => {
@@ -44,6 +36,48 @@ describe("handleLoopsEvents", () => {
   };
 
   describe("Trial started scenarios", () => {
+    it.each([
+      Object.assign(
+        new Error("409 - Email or userId already exists/is already on list"),
+        { statusCode: 409 },
+      ),
+      new Error("Loops API unavailable"),
+    ])("should send upgraded with tier even if contact creation fails: %s", async (error) => {
+      vi.mocked(createContact).mockRejectedValueOnce(error);
+
+      await handleLoopsEvents({
+        currentPremium: mockCurrentPremium,
+        newSubscription: {
+          status: "trialing",
+          trial_end: Math.floor(Date.now() / 1000) + 7 * 24 * 60 * 60,
+        },
+        newTier: "PLUS_MONTHLY",
+        logger,
+      });
+
+      expect(startedTrial).toHaveBeenCalledExactlyOnceWith(
+        "user@example.com",
+        "PLUS_MONTHLY",
+      );
+    });
+
+    it("should send upgraded only once when an active subscription has a future trial end", async () => {
+      await handleLoopsEvents({
+        currentPremium: mockCurrentPremium,
+        newSubscription: {
+          status: "active",
+          trial_end: Math.floor(Date.now() / 1000) + 7 * 24 * 60 * 60,
+        },
+        newTier: "PLUS_MONTHLY",
+        logger,
+      });
+
+      expect(startedTrial).toHaveBeenCalledExactlyOnceWith(
+        "user@example.com",
+        "PLUS_MONTHLY",
+      );
+    });
+
     it("should create contact when trial starts for new user", async () => {
       const currentPremium = {
         ...mockCurrentPremium,
@@ -58,7 +92,8 @@ describe("handleLoopsEvents", () => {
       await handleLoopsEvents({
         currentPremium,
         newSubscription,
-        newTier: "BUSINESS_MONTHLY",
+        newTier: "STARTER_MONTHLY",
+        logger,
       });
 
       expect(createContact).toHaveBeenCalledWith("user@example.com", "John");
@@ -78,7 +113,8 @@ describe("handleLoopsEvents", () => {
       await handleLoopsEvents({
         currentPremium,
         newSubscription,
-        newTier: "BUSINESS_MONTHLY",
+        newTier: "STARTER_MONTHLY",
+        logger,
       });
 
       expect(createContact).not.toHaveBeenCalled();
@@ -98,7 +134,8 @@ describe("handleLoopsEvents", () => {
       await handleLoopsEvents({
         currentPremium,
         newSubscription,
-        newTier: "BUSINESS_MONTHLY",
+        newTier: "STARTER_MONTHLY",
+        logger,
       });
 
       expect(createContact).not.toHaveBeenCalled();
@@ -119,7 +156,8 @@ describe("handleLoopsEvents", () => {
       await handleLoopsEvents({
         currentPremium,
         newSubscription,
-        newTier: "BUSINESS_MONTHLY",
+        newTier: "STARTER_MONTHLY",
+        logger,
       });
 
       expect(createContact).toHaveBeenCalledWith("user@example.com", undefined);
@@ -127,6 +165,65 @@ describe("handleLoopsEvents", () => {
   });
 
   describe("Trial completion scenarios", () => {
+    it("should set tier at scheduled trial conversion without resending on later syncs", async () => {
+      const stripeTrialEnd = new Date(Date.now() - 1000 * 60 * 60);
+      const args = {
+        currentPremium: {
+          ...mockCurrentPremium,
+          stripeSubscriptionStatus: "trialing",
+          stripeTrialEnd,
+        },
+        newSubscription: {
+          id: "sub_trial",
+          status: "active",
+          trial_end: Math.floor(stripeTrialEnd.getTime() / 1000),
+        },
+        newTier: "PLUS_MONTHLY",
+        logger,
+      };
+
+      await handleLoopsEvents(args);
+      await handleLoopsEvents({
+        ...args,
+        currentPremium: {
+          ...args.currentPremium,
+          stripeSubscriptionStatus: "active",
+          tier: "PLUS_MONTHLY",
+        },
+      });
+
+      expect(completedTrial).toHaveBeenCalledExactlyOnceWith(
+        "user@example.com",
+        "PLUS_MONTHLY",
+        "sub_trial",
+      );
+      expect(startedTrial).not.toHaveBeenCalled();
+    });
+
+    it("uses the same subscription identity for concurrent trial completion syncs", async () => {
+      const args = {
+        currentPremium: {
+          ...mockCurrentPremium,
+          stripeSubscriptionStatus: "trialing",
+        },
+        newSubscription: { id: "sub_trial", status: "active", trial_end: null },
+        newTier: "PLUS_MONTHLY",
+        logger,
+      };
+
+      await Promise.all([handleLoopsEvents(args), handleLoopsEvents(args)]);
+      await handleLoopsEvents({
+        ...args,
+        newSubscription: { ...args.newSubscription, id: "sub_other_trial" },
+      });
+
+      expect(vi.mocked(completedTrial).mock.calls).toEqual([
+        ["user@example.com", "PLUS_MONTHLY", "sub_trial"],
+        ["user@example.com", "PLUS_MONTHLY", "sub_trial"],
+        ["user@example.com", "PLUS_MONTHLY", "sub_other_trial"],
+      ]);
+    });
+
     it("should call completedTrial when trial ends and subscription becomes active", async () => {
       const currentPremium = {
         ...mockCurrentPremium,
@@ -135,6 +232,7 @@ describe("handleLoopsEvents", () => {
       };
 
       const newSubscription = {
+        id: "sub_trial",
         status: "active",
         trial_end: Math.floor(Date.now() / 1000) - 1000, // Trial ended
       };
@@ -142,12 +240,14 @@ describe("handleLoopsEvents", () => {
       await handleLoopsEvents({
         currentPremium,
         newSubscription,
-        newTier: "BUSINESS_MONTHLY",
+        newTier: "STARTER_MONTHLY",
+        logger,
       });
 
       expect(completedTrial).toHaveBeenCalledWith(
         "user@example.com",
-        "BUSINESS_MONTHLY",
+        "STARTER_MONTHLY",
+        "sub_trial",
       );
       expect(startedTrial).not.toHaveBeenCalled(); // Should not call direct upgrade
     });
@@ -160,6 +260,7 @@ describe("handleLoopsEvents", () => {
       };
 
       const newSubscription = {
+        id: "sub_trial",
         status: "active",
         trial_end: Math.floor(Date.now() / 1000) - 1000,
       };
@@ -168,6 +269,7 @@ describe("handleLoopsEvents", () => {
         currentPremium,
         newSubscription,
         newTier: null, // No tier
+        logger,
       });
 
       expect(completedTrial).not.toHaveBeenCalled();
@@ -190,12 +292,13 @@ describe("handleLoopsEvents", () => {
       await handleLoopsEvents({
         currentPremium,
         newSubscription,
-        newTier: "BUSINESS_MONTHLY",
+        newTier: "STARTER_MONTHLY",
+        logger,
       });
 
       expect(startedTrial).toHaveBeenCalledWith(
         "user@example.com",
-        "BUSINESS_MONTHLY",
+        "STARTER_MONTHLY",
       );
       expect(completedTrial).not.toHaveBeenCalled(); // Should not call trial completion
     });
@@ -215,12 +318,13 @@ describe("handleLoopsEvents", () => {
       await handleLoopsEvents({
         currentPremium,
         newSubscription,
-        newTier: "BUSINESS_MONTHLY",
+        newTier: "STARTER_MONTHLY",
+        logger,
       });
 
       expect(startedTrial).toHaveBeenCalledWith(
         "user@example.com",
-        "BUSINESS_MONTHLY",
+        "STARTER_MONTHLY",
       );
       expect(completedTrial).not.toHaveBeenCalled();
     });
@@ -240,6 +344,7 @@ describe("handleLoopsEvents", () => {
         currentPremium,
         newSubscription,
         newTier: null, // No tier
+        logger,
       });
 
       expect(startedTrial).not.toHaveBeenCalled();
@@ -259,7 +364,8 @@ describe("handleLoopsEvents", () => {
       await handleLoopsEvents({
         currentPremium,
         newSubscription,
-        newTier: "BUSINESS_MONTHLY",
+        newTier: "STARTER_MONTHLY",
+        logger,
       });
 
       expect(startedTrial).not.toHaveBeenCalled();
@@ -273,6 +379,7 @@ describe("handleLoopsEvents", () => {
       };
 
       const newSubscription = {
+        id: "sub_trial",
         status: "active",
         trial_end: null,
       };
@@ -280,7 +387,8 @@ describe("handleLoopsEvents", () => {
       await handleLoopsEvents({
         currentPremium,
         newSubscription,
-        newTier: "BUSINESS_MONTHLY",
+        newTier: "STARTER_MONTHLY",
+        logger,
       });
 
       // Should call completedTrial, not startedTrial
@@ -304,7 +412,8 @@ describe("handleLoopsEvents", () => {
       await handleLoopsEvents({
         currentPremium,
         newSubscription,
-        newTier: "BUSINESS_MONTHLY",
+        newTier: "STARTER_MONTHLY",
+        logger,
       });
 
       expect(cancelledPremium).toHaveBeenCalledWith("user@example.com");
@@ -324,7 +433,8 @@ describe("handleLoopsEvents", () => {
       await handleLoopsEvents({
         currentPremium,
         newSubscription,
-        newTier: "BUSINESS_MONTHLY",
+        newTier: "STARTER_MONTHLY",
+        logger,
       });
 
       expect(cancelledPremium).toHaveBeenCalledWith("user@example.com");
@@ -344,7 +454,8 @@ describe("handleLoopsEvents", () => {
       await handleLoopsEvents({
         currentPremium,
         newSubscription,
-        newTier: "BUSINESS_MONTHLY",
+        newTier: "STARTER_MONTHLY",
+        logger,
       });
 
       expect(cancelledPremium).toHaveBeenCalledWith("user@example.com");
@@ -364,7 +475,8 @@ describe("handleLoopsEvents", () => {
       await handleLoopsEvents({
         currentPremium,
         newSubscription,
-        newTier: "BUSINESS_MONTHLY",
+        newTier: "STARTER_MONTHLY",
+        logger,
       });
 
       expect(cancelledPremium).not.toHaveBeenCalled();
@@ -376,7 +488,8 @@ describe("handleLoopsEvents", () => {
       await handleLoopsEvents({
         currentPremium: null,
         newSubscription: mockNewSubscription,
-        newTier: "BUSINESS_MONTHLY",
+        newTier: "STARTER_MONTHLY",
+        logger,
       });
 
       expect(createContact).not.toHaveBeenCalled();
@@ -395,7 +508,8 @@ describe("handleLoopsEvents", () => {
       await handleLoopsEvents({
         currentPremium,
         newSubscription: mockNewSubscription,
-        newTier: "BUSINESS_MONTHLY",
+        newTier: "STARTER_MONTHLY",
+        logger,
       });
 
       expect(createContact).not.toHaveBeenCalled();
@@ -420,7 +534,8 @@ describe("handleLoopsEvents", () => {
       await handleLoopsEvents({
         currentPremium,
         newSubscription,
-        newTier: "BUSINESS_MONTHLY",
+        newTier: "STARTER_MONTHLY",
+        logger,
       });
 
       expect(createContact).toHaveBeenCalledWith("admin@example.com", "Admin");
@@ -447,14 +562,15 @@ describe("handleLoopsEvents", () => {
         handleLoopsEvents({
           currentPremium,
           newSubscription,
-          newTier: "BUSINESS_MONTHLY",
+          newTier: "STARTER_MONTHLY",
+          logger,
         }),
       ).resolves.not.toThrow();
     });
   });
 
   describe("Complex scenarios", () => {
-    it("should handle trial start and not trigger payment events", async () => {
+    it("should send the upgraded event with tier when a trial starts", async () => {
       const currentPremium = {
         ...mockCurrentPremium,
         stripeSubscriptionStatus: null,
@@ -468,14 +584,17 @@ describe("handleLoopsEvents", () => {
       await handleLoopsEvents({
         currentPremium,
         newSubscription,
-        newTier: "BUSINESS_MONTHLY",
+        newTier: "STARTER_MONTHLY",
+        logger,
       });
 
-      // Should create contact for trial start
       expect(createContact).toHaveBeenCalledWith("user@example.com", "John");
-      // Should NOT trigger payment events since still trialing
+      // Sets tier so the Loops "Non Premium" segment excludes trial users
+      expect(startedTrial).toHaveBeenCalledWith(
+        "user@example.com",
+        "STARTER_MONTHLY",
+      );
       expect(completedTrial).not.toHaveBeenCalled();
-      expect(startedTrial).not.toHaveBeenCalled();
     });
 
     it("should handle user with multiple spaces in name", async () => {
@@ -493,7 +612,8 @@ describe("handleLoopsEvents", () => {
       await handleLoopsEvents({
         currentPremium,
         newSubscription,
-        newTier: "BUSINESS_MONTHLY",
+        newTier: "STARTER_MONTHLY",
+        logger,
       });
 
       expect(createContact).toHaveBeenCalledWith("user@example.com", "John");

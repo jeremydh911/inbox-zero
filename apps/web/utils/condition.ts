@@ -1,13 +1,10 @@
-import { LogicalOperator } from "@/generated/prisma/enums";
 import type { Rule } from "@/generated/prisma/client";
 import { ConditionType, type CoreConditionType } from "@/utils/config";
 import type {
   CreateRuleBody,
   ZodCondition,
 } from "@/utils/actions/rule.validation";
-import { createScopedLogger } from "@/utils/logger";
-
-const logger = createScopedLogger("condition");
+import type { Logger } from "@/utils/logger";
 
 export type RuleConditions = Partial<
   Pick<
@@ -47,17 +44,56 @@ export function getConditions(rule: RuleConditions) {
     conditions.push({
       type: ConditionType.AI,
       instructions: rule.instructions,
+      from: null,
+      to: null,
+      subject: null,
+      body: null,
     });
   }
 
   if (isStaticRule(rule)) {
-    conditions.push({
-      type: ConditionType.STATIC,
-      from: rule.from,
-      to: rule.to,
-      subject: rule.subject,
-      body: rule.body,
-    });
+    // Split static conditions into separate conditions for each populated field
+    // This matches the new UI where each condition has only one field
+    if (rule.from) {
+      conditions.push({
+        type: ConditionType.STATIC,
+        from: rule.from,
+        to: null,
+        subject: null,
+        body: null,
+        instructions: null,
+      });
+    }
+    if (rule.to) {
+      conditions.push({
+        type: ConditionType.STATIC,
+        from: null,
+        to: rule.to,
+        subject: null,
+        body: null,
+        instructions: null,
+      });
+    }
+    if (rule.subject) {
+      conditions.push({
+        type: ConditionType.STATIC,
+        from: null,
+        to: null,
+        subject: rule.subject,
+        body: null,
+        instructions: null,
+      });
+    }
+    if (rule.body) {
+      conditions.push({
+        type: ConditionType.STATIC,
+        from: null,
+        to: null,
+        subject: null,
+        body: rule.body,
+        instructions: null,
+      });
+    }
   }
 
   return conditions;
@@ -83,12 +119,14 @@ export function getEmptyCondition(type: CoreConditionType): ZodCondition {
         instructions: "",
       };
     case ConditionType.STATIC:
+      // Default to "from" field for new STATIC conditions
       return {
         type: ConditionType.STATIC,
         from: null,
         to: null,
         subject: null,
         body: null,
+        instructions: null,
       };
     default:
       // biome-ignore lint/correctness/noSwitchDeclarations: intentional exhaustive check
@@ -107,6 +145,7 @@ type FlattenedConditions = {
 
 export const flattenConditions = (
   conditions: ZodCondition[],
+  logger: Logger,
 ): FlattenedConditions => {
   return conditions.reduce((acc, condition) => {
     switch (condition.type) {
@@ -114,10 +153,10 @@ export const flattenConditions = (
         acc.instructions = condition.instructions;
         break;
       case ConditionType.STATIC:
-        acc.to = condition.to;
-        acc.from = condition.from;
-        acc.subject = condition.subject;
-        acc.body = condition.body;
+        if (condition.to) acc.to = condition.to;
+        if (condition.from) acc.from = condition.from;
+        if (condition.subject) acc.subject = condition.subject;
+        if (condition.body) acc.body = condition.body;
         break;
       default:
         logger.warn("Unknown condition type", { condition });
@@ -128,49 +167,3 @@ export const flattenConditions = (
     return acc;
   }, {} as FlattenedConditions);
 };
-
-//========================================
-// toString utils
-//========================================
-
-export function conditionTypesToString(rule: RuleConditions) {
-  return getConditions(rule)
-    .map((condition) => conditionTypeToString(condition.type))
-    .join(", ");
-}
-
-function conditionTypeToString(conditionType: ConditionType): string {
-  switch (conditionType) {
-    case ConditionType.AI:
-      return "AI";
-    case ConditionType.STATIC:
-      return "Static";
-    case ConditionType.LEARNED_PATTERN:
-      return "Group";
-    case ConditionType.PRESET:
-      return "Preset";
-    default:
-      // biome-ignore lint/correctness/noSwitchDeclarations: intentional exhaustive check
-      const exhaustiveCheck: never = conditionType;
-      return exhaustiveCheck;
-  }
-}
-
-export function conditionsToString(rule: RuleConditions) {
-  const conditions: string[] = [];
-  const connector =
-    rule.conditionalOperator === LogicalOperator.AND ? " AND " : " OR ";
-
-  // Static conditions - grouped with commas
-  const staticConditions: string[] = [];
-  if (rule.from) staticConditions.push(`From: ${rule.from}`);
-  if (rule.subject) staticConditions.push(`Subject: "${rule.subject}"`);
-  if (rule.to) staticConditions.push(`To: ${rule.to}`);
-  if (rule.body) staticConditions.push(`Body: "${rule.body}"`);
-  if (staticConditions.length) conditions.push(staticConditions.join(", "));
-
-  // AI condition
-  if (rule.instructions) conditions.push(rule.instructions);
-
-  return conditions.join(connector);
-}

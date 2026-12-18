@@ -5,10 +5,13 @@ import { withGmailRetry } from "@/utils/gmail/retry";
 const logger = createScopedLogger("gmail-signature");
 
 export interface GmailSignature {
-  email: string;
-  signature: string;
-  isDefault: boolean;
   displayName?: string;
+  email: string;
+  isDefault: boolean;
+  isPrimary: boolean;
+  /** Gmail won't send from an alias whose ownership is still unconfirmed. */
+  isVerified: boolean;
+  signature: string;
 }
 
 /**
@@ -39,6 +42,8 @@ export async function getGmailSignatures(
         email: sendAs.sendAsEmail,
         signature: sendAs.signature || "",
         isDefault: sendAs.isDefault ?? false,
+        isPrimary: sendAs.isPrimary ?? false,
+        isVerified: sendAs.verificationStatus !== "pending",
         displayName: sendAs.displayName || undefined,
       });
     }

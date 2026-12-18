@@ -1,25 +1,41 @@
 import { deleteContact as deleteLoopsContact } from "@inboxzero/loops";
-import { deleteContact as deleteResendContact } from "@inboxzero/resend";
+import { cancelStripeSubscriptionForDeletedUser } from "@/ee/billing/stripe/account-deletion";
+import { deleteContact as deleteResendContact } from "@inboxzero/transactional-email";
+import { withThreadPageBufferDeletion } from "@/utils/redis/thread-page-buffer";
 import prisma from "@/utils/prisma";
-import { deleteTinybirdAiCalls } from "@inboxzero/tinybird-ai-analytics";
-import { deletePosthogUser, trackUserDeleted } from "@/utils/posthog";
-import { captureException } from "@/utils/error";
-import { unwatchEmails } from "@/app/api/watch/controller";
-import { createEmailProvider } from "@/utils/email/provider";
-import type { EmailProvider } from "@/utils/email/types";
-import { createScopedLogger } from "@/utils/logger";
-import { sleep } from "@/utils/sleep";
+import { deleteTinybirdEmailData } from "@inboxzero/tinybird";
+import { after } from "next/server";
+import {
+  deletePosthogUser,
+  trackUserDeleted,
+  trackUserDeletionRequested,
+} from "@/utils/posthog";
+import { captureException, SafeError } from "@/utils/error";
+import { stopWatchingEmailAccount } from "@/utils/email/watch-manager";
+import type { Logger } from "@/utils/logger";
+import { prepareMemberRemovalNotifications } from "@/utils/team-comments/member-removal";
+import { clearCachedResearchForUser } from "@/utils/redis/research-cache";
+import { releaseAccountRecordings } from "@/utils/meeting-recorder/delete-media";
+import {
+  DELETE_ACCOUNT_REQUIRES_OWNER_TRANSFER_ERROR,
+  getDeletableOrganizationIdsOrThrow,
+  getDeletedAccountOwnershipImpact,
+  getDeleteSoloOrganizationsOperation,
+  isMemberEmailAccountForeignKeyError,
+  isOrganizationOwnerInvariantError,
+} from "@/utils/organizations/ownership";
 
-const logger = createScopedLogger("user/delete");
-
-export async function deleteUser({ userId }: { userId: string }) {
+export async function deleteUser({
+  userId,
+  logger,
+}: {
+  userId: string;
+  logger: Logger;
+}) {
   const accounts = await prisma.account.findMany({
     where: { userId },
     select: {
       provider: true,
-      access_token: true,
-      refresh_token: true,
-      expires_at: true,
       emailAccount: {
         select: {
           id: true,
@@ -29,113 +45,173 @@ export async function deleteUser({ userId }: { userId: string }) {
       },
     },
   });
+  const emailAccountIds = accounts
+    .map((account) => account.emailAccount?.id)
+    .filter((id): id is string => Boolean(id));
+  const ownershipImpact =
+    await getDeletedAccountOwnershipImpact(emailAccountIds);
+  const organizationIdsToDelete = getDeletableOrganizationIdsOrThrow(
+    ownershipImpact,
+    DELETE_ACCOUNT_REQUIRES_OWNER_TRANSFER_ERROR,
+  );
 
-  const resourcesPromise = accounts.map(async (account) => {
-    if (!account.emailAccount) return Promise.resolve();
+  // Billing stops before anything is removed, so a failure leaves the account
+  // intact for a retry rather than deleted but still being charged.
+  await cancelStripeSubscriptionForDeletedUser({ userId, logger }).catch(
+    (error) => {
+      logger.error("Failed to cancel Stripe subscription on deletion", {
+        error,
+      });
+      captureException(error);
+      throw new SafeError(
+        "We couldn't cancel your subscription. Please cancel it from the billing page, then try again.",
+      );
+    },
+  );
 
-    // Create email provider for unwatching
-    const emailProvider = account.access_token
-      ? await createEmailProvider({
-          emailAccountId: account.emailAccount.id,
-          provider: account.provider,
-        })
-      : null;
-
-    return deleteResources({
-      emailAccountId: account.emailAccount.id,
-      email: account.emailAccount.email,
-      userId,
-      emailProvider,
-      subscriptionId: account.emailAccount.watchEmailsSubscriptionId,
-    });
-  });
+  // Drop every session before the slower resource cleanup so a second device
+  // cannot keep calling the API while deletion is in progress.
+  await prisma.session.deleteMany({ where: { userId } });
 
   logger.info("Deleting user resources");
 
   try {
-    deleteTinybirdAiCalls({ userId }).catch((error) => {
-      logger.error("Error deleting Tinybird AI calls", {
-        error,
-        userId,
-      });
-      captureException(error, { extra: { userId } }, userId);
+    await trackUserDeletionRequested(userId).catch((error) => {
+      logger.error("Error tracking user deletion request", { error });
+      captureException(error);
     });
 
-    // Then proceed with the regular deletion process
-    const results = await Promise.allSettled(resourcesPromise);
+    clearCachedResearchForUser(userId).catch((error) => {
+      logger.error("Error clearing cached research", { error });
+      captureException(error);
+    });
 
-    logger.info("User resources deleted");
-
-    // Log any failures
-    const failures = results.filter((r) => r.status === "rejected");
-    if (failures.length > 0) {
-      logger.error("Some deletion operations failed", {
-        userId,
-        failures: failures.map((f) => (f as PromiseRejectedResult).reason),
+    await withThreadPageBufferDeletion(emailAccountIds, async () => {
+      await deleteSoloOrganizations({
+        organizationIds: organizationIdsToDelete,
+        deletedEmailAccountIds: emailAccountIds,
       });
 
-      const originalError = (failures[0] as PromiseRejectedResult)?.reason;
-      const customError = new Error("User deletion error");
-      customError.cause = originalError;
+      const emailAccounts = accounts.flatMap((account) =>
+        account.emailAccount
+          ? [{ ...account.emailAccount, provider: account.provider }]
+          : [],
+      );
 
-      captureException(customError, { extra: { failures, userId } });
-    }
+      // Watches and meeting bots are found through rows that cascade with the
+      // user, so every mailbox is released before the user is deleted.
+      const releases = await Promise.allSettled(
+        emailAccounts.map(async (emailAccount) => {
+          await stopWatchingEmailAccount({
+            emailAccountId: emailAccount.id,
+            provider: emailAccount.provider,
+            subscriptionId: emailAccount.watchEmailsSubscriptionId,
+            logger,
+          });
+          await releaseAccountRecordings({
+            emailAccountId: emailAccount.id,
+            logger,
+          });
+        }),
+      );
+      // Settle every mailbox first so a retry cannot overlap unfinished cleanup.
+      const failedRelease = releases.find(
+        (result): result is PromiseRejectedResult =>
+          result.status === "rejected",
+      );
+      if (failedRelease) throw failedRelease.reason;
+
+      await deleteUserRows({ userId, emailAccountIds, logger });
+
+      await Promise.allSettled(
+        emailAccounts.flatMap(({ email }) => [
+          deleteLoopsContact(email),
+          deletePosthogUser({ email }),
+          deleteResendContact({ email }),
+        ]),
+      );
+
+      logger.info("User resources deleted");
+    });
+
+    const emails = accounts
+      .map((account) => account.emailAccount?.email)
+      .filter((email): email is string => Boolean(email));
+    after(() =>
+      deleteTinybirdEmailData(emails).catch((error) => {
+        logger.error("Error deleting Tinybird data", { error });
+        captureException(error);
+      }),
+    );
   } catch (error) {
     logger.error("Error during user resources deletion process", {
       error,
-      userId,
     });
-    captureException(error, { extra: { userId } }, userId);
+    captureException(error);
+    throw error;
   }
 }
 
-async function deleteResources({
-  emailAccountId,
-  email,
-  userId,
-  emailProvider,
-  subscriptionId,
+async function deleteSoloOrganizations({
+  organizationIds,
+  deletedEmailAccountIds,
 }: {
-  emailAccountId: string;
-  email: string;
-  userId: string;
-  emailProvider: EmailProvider | null;
-  subscriptionId: string | null;
+  organizationIds: string[];
+  deletedEmailAccountIds: string[];
 }) {
-  const resourcesPromise = Promise.allSettled([
-    deleteLoopsContact(emailAccountId),
-    deletePosthogUser({ email }),
-    deleteResendContact({ email }),
-    emailProvider
-      ? unwatchEmails({
-          emailAccountId,
-          provider: emailProvider,
-          subscriptionId,
-        })
-      : Promise.resolve(),
-  ]);
+  if (organizationIds.length === 0) return;
 
+  await getDeleteSoloOrganizationsOperation(
+    organizationIds,
+    deletedEmailAccountIds,
+  );
+}
+
+async function deleteUserRows({
+  userId,
+  emailAccountIds,
+  logger,
+}: {
+  userId: string;
+  emailAccountIds: string[];
+  logger: Logger;
+}) {
   try {
     // First delete ExecutedRules and their associated ExecutedActions in batches
     // If we try do this in one go for a user with a lot of executed rules, this will fail
     logger.info("Deleting ExecutedRules in batches");
-    await deleteExecutedRulesInBatches({ emailAccountId });
+    for (const emailAccountId of emailAccountIds) {
+      await deleteExecutedRulesInBatches({ emailAccountId, logger });
+    }
 
     logger.info("Deleting user");
-    await prisma.user.delete({ where: { id: userId } });
+    const notifyConversations = await prepareMemberRemovalNotifications(
+      { emailAccount: { userId } },
+      logger,
+    );
+    // Members restrict email account deletion, so they go first.
+    // Deleting the user cascades through all remaining account data, which
+    // can outlast the default 5s transaction timeout for large accounts.
+    const [, deletedUser] = await prisma.$transaction(
+      [
+        prisma.member.deleteMany({ where: { emailAccount: { userId } } }),
+        prisma.user.deleteMany({ where: { id: userId } }),
+      ],
+      { timeout: 60_000 },
+    );
+    await notifyConversations();
 
-    // posthod track deleted events
-    await trackUserDeleted(userId);
+    // PostHog tracks the completed delete after the database delete succeeds.
+    if (deletedUser.count > 0) await trackUserDeleted(userId);
   } catch (error) {
-    logger.error("Error during database user deletion process", {
-      error,
-      emailAccountId,
-    });
-    captureException(error, { extra: { emailAccountId } }, emailAccountId);
+    if (
+      isOrganizationOwnerInvariantError(error) ||
+      isMemberEmailAccountForeignKeyError(error)
+    ) {
+      throw new SafeError(DELETE_ACCOUNT_REQUIRES_OWNER_TRANSFER_ERROR);
+    }
     throw error;
   }
-
-  return resourcesPromise;
 }
 
 /**
@@ -143,10 +219,12 @@ async function deleteResources({
  */
 async function deleteExecutedRulesInBatches({
   emailAccountId,
-  batchSize = 100,
+  batchSize = 1000,
+  logger,
 }: {
   emailAccountId: string;
   batchSize?: number;
+  logger: Logger;
 }) {
   let deletedTotal = 0;
 
@@ -155,35 +233,41 @@ async function deleteExecutedRulesInBatches({
     const executedRules = await prisma.executedRule.findMany({
       where: { emailAccountId },
       select: { id: true },
+      orderBy: { id: "asc" },
       take: batchSize,
     });
 
     if (executedRules.length === 0) {
-      logger.info(
-        `Completed deletion of ExecutedRules, total: ${deletedTotal}`,
-      );
+      logger.info("Completed deletion of ExecutedRules", {
+        total: deletedTotal,
+      });
       break;
     }
 
     const ruleIds = executedRules.map((rule) => rule.id);
 
-    // 2. Delete ExecutedActions for these rules
-    await prisma.executedAction.deleteMany({
-      where: { executedRuleId: { in: ruleIds } },
+    const { count: deletedScheduledActionCount } =
+      await prisma.scheduledAction.deleteMany({
+        where: { executedRuleId: { in: ruleIds } },
+      });
+
+    const { count: deletedExecutedActionCount } =
+      await prisma.executedAction.deleteMany({
+        where: { executedRuleId: { in: ruleIds } },
+      });
+
+    const { count: deletedExecutedRuleCount } =
+      await prisma.executedRule.deleteMany({
+        where: { id: { in: ruleIds } },
+      });
+
+    deletedTotal += deletedExecutedRuleCount;
+    logger.info("Deleted batch of ExecutedRules", {
+      deletedCount: deletedExecutedRuleCount,
+      deletedExecutedActionCount,
+      deletedScheduledActionCount,
+      total: deletedTotal,
     });
-
-    // 3. Delete the ExecutedRules
-    const { count } = await prisma.executedRule.deleteMany({
-      where: { id: { in: ruleIds } },
-    });
-
-    deletedTotal += count;
-    logger.info(
-      `Deleted batch of ${count} ExecutedRules, total: ${deletedTotal}`,
-    );
-
-    // Small delay to prevent database overload (optional)
-    await sleep(100);
   }
 
   return deletedTotal;

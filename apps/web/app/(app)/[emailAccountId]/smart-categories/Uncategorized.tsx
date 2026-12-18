@@ -2,6 +2,7 @@
 
 import useSWRInfinite from "swr/infinite";
 import { useMemo, useCallback } from "react";
+import { Trans, useLingui } from "@lingui/react/macro";
 import { ChevronsDownIcon, SparklesIcon, StopCircleIcon } from "lucide-react";
 import { ClientOnly } from "@/components/ClientOnly";
 import { SendersTable } from "@/components/GroupedTable";
@@ -17,7 +18,8 @@ import {
 } from "@/store/ai-categorize-sender-queue";
 import { SectionDescription } from "@/components/Typography";
 import { ButtonLoader } from "@/components/Loading";
-import { PremiumTooltip, usePremium } from "@/components/PremiumAlert";
+import { PremiumTooltip } from "@/components/PremiumAlert";
+import { usePremium } from "@/hooks/usePremium";
 import { usePremiumModal } from "@/app/(app)/premium/PremiumModal";
 import { Toggle } from "@/components/Toggle";
 import { setAutoCategorizeAction } from "@/utils/actions/categorize";
@@ -32,6 +34,7 @@ export function Uncategorized({
   categories: CategoryWithRules[];
   autoCategorizeSenders: boolean;
 }) {
+  const { t } = useLingui();
   const { hasAiAccess } = usePremium();
   const { PremiumModal, openModal: openPremiumModal } = usePremiumModal();
 
@@ -40,9 +43,11 @@ export function Uncategorized({
 
   const senders = useMemo(
     () =>
-      senderAddresses?.map((address) => {
-        return { address, category: null };
-      }),
+      senderAddresses?.map((sender) => ({
+        address: sender.email,
+        name: sender.name,
+        category: null,
+      })),
     [senderAddresses],
   );
 
@@ -61,18 +66,18 @@ export function Uncategorized({
               disabled={!hasAiAccess}
               onClick={async () => {
                 if (!senderAddresses?.length) {
-                  toastError({ description: "No senders to categorize" });
+                  toastError({ description: t`No senders to categorize` });
                   return;
                 }
 
                 pushToAiCategorizeSenderQueueAtom({
-                  pushIds: senderAddresses,
+                  pushIds: senderAddresses.map((s) => s.email),
                   emailAccountId,
                 });
               }}
             >
               <SparklesIcon className="mr-2 size-4" />
-              Categorize all with AI
+              <Trans>Categorize all with AI</Trans>
             </Button>
           </PremiumTooltip>
 
@@ -84,7 +89,7 @@ export function Uncategorized({
               }}
             >
               <StopCircleIcon className="mr-2 size-4" />
-              Stop
+              <Trans>Stop</Trans>
             </Button>
           )}
         </div>
@@ -93,7 +98,7 @@ export function Uncategorized({
           <div className="mr-1.5">
             <TooltipExplanation
               size="sm"
-              text="Automatically categorize new senders when they email you"
+              text={t`Automatically categorize new senders when they email you`}
             />
           </div>
           <AutoCategorizeToggle
@@ -117,14 +122,14 @@ export function Uncategorized({
                 ) : (
                   <ChevronsDownIcon className="mr-2 size-4" />
                 )}
-                Load More
+                <Trans>Load More</Trans>
               </Button>
             )}
           </>
         ) : (
           !isLoading && (
             <SectionDescription className="p-4">
-              No senders left to categorize!
+              <Trans>No senders left to categorize!</Trans>
             </SectionDescription>
           )
         )}
@@ -141,10 +146,12 @@ function AutoCategorizeToggle({
   autoCategorizeSenders: boolean;
   emailAccountId: string;
 }) {
+  const { t } = useLingui();
+
   return (
     <Toggle
       name="autoCategorizeSenders"
-      label="Auto categorize"
+      label={t`Auto categorize`}
       enabled={autoCategorizeSenders}
       onChange={async (enabled) => {
         await setAutoCategorizeAction(emailAccountId, {
@@ -182,9 +189,10 @@ function useSenders() {
   }, [setSize, size]);
 
   // Combine all senders from all pages
-  const allSenders = useMemo(() => {
-    return data?.flatMap((page) => page.uncategorizedSenders);
-  }, [data]);
+  const allSenders = useMemo(
+    () => data?.flatMap((page) => page.uncategorizedSenders),
+    [data],
+  );
 
   // Check if there's more data to load by looking at the last page
   const hasMore = !!data?.[data.length - 1]?.nextOffset;

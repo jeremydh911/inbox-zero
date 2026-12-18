@@ -3,22 +3,33 @@
 import { z } from "zod";
 import { handleGmailPermissionsCheck } from "@/utils/gmail/permissions";
 import { actionClient, adminActionClient } from "@/utils/actions/safe-action";
-import { getGmailAndAccessTokenForEmail } from "@/utils/account";
+import {
+  getGmailAndAccessTokenForEmail,
+  getOutlookClientForEmail,
+} from "@/utils/email-account-client";
 import prisma from "@/utils/prisma";
 import { SafeError } from "@/utils/error";
-import { isGoogleProvider } from "@/utils/email/provider-types";
+import {
+  isGoogleProvider,
+  isMicrosoftProvider,
+} from "@/utils/email/provider-types";
+import type { Logger } from "@/utils/logger";
 
 export const checkPermissionsAction = actionClient
   .metadata({ name: "checkPermissions" })
   .action(async ({ ctx: { emailAccountId, provider, logger } }) => {
+    if (isMicrosoftProvider(provider)) {
+      return checkOutlookPermissions({ emailAccountId, logger });
+    }
+
     if (!isGoogleProvider(provider)) {
-      // TODO: add Outlook handling
       return { hasAllPermissions: true, hasRefreshToken: true };
     }
 
     try {
       const { accessToken, tokens } = await getGmailAndAccessTokenForEmail({
         emailAccountId,
+        logger,
       });
 
       if (!tokens.refreshToken || !accessToken)
@@ -28,19 +39,24 @@ export const checkPermissionsAction = actionClient
         accessToken,
         refreshToken: tokens.refreshToken,
         emailAccountId,
+        grantedScope: tokens.scope,
       });
 
       if (error) throw new SafeError(error);
 
-      if (!hasAllPermissions) return { hasAllPermissions: false };
+      if (!hasAllPermissions)
+        return { hasRefreshToken: true, hasAllPermissions: false };
 
       if (!tokens.refreshToken)
         return { hasRefreshToken: false, hasAllPermissions };
 
       return { hasRefreshToken: true, hasAllPermissions };
     } catch (error) {
-      logger.error("Failed to check permissions", { error });
-      // throw new SafeError("Failed to check permissions");
+      // A disconnected account is the state this check exists to report, and
+      // the client already logged the missing token.
+      if (!isMissingRefreshTokenError(error)) {
+        logger.error("Failed to check permissions", { error });
+      }
       return { hasRefreshToken: false, hasAllPermissions: false };
     }
   });
@@ -57,12 +73,17 @@ export const adminCheckPermissionsAction = adminActionClient
       if (!emailAccount) throw new SafeError("Email account not found");
       const emailAccountId = emailAccount.id;
 
+      if (isMicrosoftProvider(emailAccount.account.provider)) {
+        return checkOutlookPermissions({ emailAccountId, logger });
+      }
+
       if (!isGoogleProvider(emailAccount.account.provider)) {
-        throw new SafeError("Not supported for non-Google providers");
+        throw new SafeError("Unsupported provider");
       }
 
       const { accessToken, tokens } = await getGmailAndAccessTokenForEmail({
         emailAccountId,
+        logger,
       });
       if (!accessToken) throw new SafeError("No Gmail access token");
 
@@ -70,6 +91,7 @@ export const adminCheckPermissionsAction = adminActionClient
         accessToken,
         refreshToken: tokens.refreshToken,
         emailAccountId,
+        grantedScope: tokens.scope,
       });
       if (error) throw new SafeError(error);
       return { hasAllPermissions };
@@ -78,3 +100,26 @@ export const adminCheckPermissionsAction = adminActionClient
       throw new SafeError("Failed to check permissions");
     }
   });
+
+async function checkOutlookPermissions({
+  emailAccountId,
+  logger,
+}: {
+  emailAccountId: string;
+  logger: Logger;
+}) {
+  try {
+    const client = await getOutlookClientForEmail({ emailAccountId, logger });
+    await client.getUserProfile();
+    return { hasAllPermissions: true, hasRefreshToken: true };
+  } catch (error) {
+    if (!isMissingRefreshTokenError(error)) {
+      logger.error("Outlook permissions check failed", { error });
+    }
+    return { hasAllPermissions: false, hasRefreshToken: false };
+  }
+}
+
+function isMissingRefreshTokenError(error: unknown) {
+  return error instanceof SafeError && error.message === "No refresh token";
+}

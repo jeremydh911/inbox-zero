@@ -5,7 +5,7 @@ import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
 import { Combobox } from "@/components/Combobox";
 import { createLabelAction } from "@/utils/actions/mail";
-import type { EmailLabel } from "@/providers/EmailProvider";
+import type { EmailLabel } from "@/providers/email-label-types";
 
 export function LabelCombobox({
   value,
@@ -19,7 +19,7 @@ export function LabelCombobox({
     id: string | null;
     name: string | null;
   };
-  onChangeValue: (value: string) => void;
+  onChangeValue: (label: { id: string; name: string }) => void;
   userLabels: EmailLabel[];
   isLoading: boolean;
   mutate: () => Promise<unknown>;
@@ -38,7 +38,10 @@ export function LabelCombobox({
         label: label.name || "",
       }))}
       value={value.id || ""}
-      onChangeValue={onChangeValue}
+      onChangeValue={(id) => {
+        const label = userLabels.find((label) => label.id === id);
+        onChangeValue({ id, name: label?.name ?? "" });
+      }}
       search={search}
       onSearch={setSearch}
       placeholder={selectedLabel?.name || "Select a label"}
@@ -65,7 +68,10 @@ export function LabelCombobox({
 
                     // Auto-select the newly created label
                     if (res?.data?.id) {
-                      onChangeValue(res.data.id);
+                      onChangeValue({
+                        id: res.data.id,
+                        name: res.data.name || searchValue,
+                      });
                     }
 
                     return res;
@@ -73,8 +79,12 @@ export function LabelCombobox({
                   {
                     loading: `Creating label "${searchValue}"...`,
                     success: `Created label "${searchValue}"`,
-                    error: (errorMessage) =>
-                      `Error creating label "${searchValue}": ${errorMessage}`,
+                    error: (errorMessage: unknown) =>
+                      `Error creating label "${searchValue}": ${
+                        errorMessage instanceof Error
+                          ? errorMessage.message
+                          : String(errorMessage)
+                      }`,
                   },
                 );
               }}

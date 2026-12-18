@@ -1,33 +1,62 @@
 "use client";
 
+import { plural } from "@lingui/core/macro";
+import { useLingui } from "@lingui/react/macro";
 import { memo, useEffect } from "react";
-import { resetTotalThreads, useQueueState } from "@/store/archive-queue";
+import {
+  clearArchiveSenderStatuses,
+  useArchiveQueueProgress,
+} from "@/store/archive-sender-queue";
 import { ProgressPanel } from "@/components/ProgressPanel";
+import { useAccount } from "@/providers/EmailAccountProvider";
 
-export const ArchiveProgress = memo(() => {
-  const { totalThreads, activeThreads } = useQueueState();
+// A named function rather than an inline arrow: the Lingui macro resolves a
+// nested plural() inside memo(() => ...) to the global i18n instance.
+export const ArchiveProgress = memo(ArchiveProgressPanel);
 
-  // Make sure activeThreads is an object as this was causing an error.
-  const threadsRemaining = Object.values(activeThreads || {}).length;
-  const totalProcessed = totalThreads - threadsRemaining;
-  const progress = (totalProcessed / totalThreads) * 100;
-  const isCompleted = progress === 100;
+function ArchiveProgressPanel() {
+  const { t } = useLingui();
+  const { emailAccountId } = useAccount();
+  const bulkArchiveProgress = useArchiveQueueProgress(emailAccountId);
+  const totalItems = bulkArchiveProgress?.totalItems ?? 0;
+  const completedItems = bulkArchiveProgress?.completedItems ?? 0;
+  const failedItems = bulkArchiveProgress?.failedItems ?? 0;
+  const activeItems = bulkArchiveProgress?.activeItems ?? 0;
 
   useEffect(() => {
-    if (isCompleted) {
-      setTimeout(() => {
-        resetTotalThreads();
-      }, 5000);
-    }
-  }, [isCompleted]);
+    if (!totalItems || activeItems) return;
+    const timeoutId = setTimeout(
+      () => clearArchiveSenderStatuses(emailAccountId),
+      3000,
+    );
+    return () => clearTimeout(timeoutId);
+  }, [activeItems, emailAccountId, totalItems]);
+
+  if (!totalItems) return null;
+
+  const inProgressText = failedItems
+    ? t`Archiving senders... ${plural(failedItems, {
+        one: "# failed.",
+        other: "# failed.",
+      })}`
+    : t`Archiving senders...`;
+  const completedText = failedItems
+    ? t`Archiving finished: ${plural(completedItems, {
+        one: "# succeeded",
+        other: "# succeeded",
+      })}, ${plural(failedItems, {
+        one: "# failed.",
+        other: "# failed.",
+      })}`
+    : t`Archiving complete!`;
 
   return (
     <ProgressPanel
-      totalItems={totalThreads}
-      remainingItems={threadsRemaining}
-      inProgressText="Archiving emails..."
-      completedText="Archiving complete!"
-      itemLabel="emails"
+      totalItems={totalItems}
+      remainingItems={activeItems}
+      inProgressText={inProgressText}
+      completedText={completedText}
+      itemLabel={t`senders`}
     />
   );
-});
+}

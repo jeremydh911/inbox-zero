@@ -10,9 +10,16 @@ import {
 } from "@/components/new-landing/common/Typography";
 import { Button } from "@/components/new-landing/common/Button";
 import { BlogHeader } from "@/components/layouts/BlogLayout";
+import { getBrandTitle } from "@/utils/branding";
+import { LandingLinguiProvider } from "@/providers/LandingLinguiProvider";
+import { initLandingLingui } from "@/utils/i18n/server";
+
+// The root layout reads the landing locale header, which would skip prerender.
+// This URL is English and has no request data.
+export const dynamic = "force-static";
 
 export const metadata: Metadata = {
-  title: "Open Source Friends | Inbox Zero",
+  title: getBrandTitle("Open Source Friends"),
   description: "Some other great Open Source projects to follow",
   alternates: { canonical: "/oss-friends" },
 };
@@ -28,8 +35,11 @@ export default async function OSSFriendsPage() {
     const res = await fetch("https://formbricks.com/api/oss-friends");
     const data: { data: OSSFriend[] } = await res.json();
 
+    // The shared landing sections (CTA, footer) are translated components.
+    initLandingLingui("en");
+
     return (
-      <>
+      <LandingLinguiProvider locale="en">
         <BlogHeader />
 
         <div className="mx-auto mt-20 max-w-6xl pb-10">
@@ -40,31 +50,29 @@ export default async function OSSFriendsPage() {
             </Paragraph>
           </div>
           <div className="mt-20 grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-3">
-            {data.data?.map((friend) => {
-              return (
-                <CardBasic key={friend.name}>
-                  <TypographyH3>
-                    <Link href={friend.href}>{friend.name}</Link>
-                  </TypographyH3>
-                  <SectionDescription className="mt-4">
-                    {friend.description}
-                  </SectionDescription>
-                  <div className="mt-4">
-                    <Button asChild>
-                      <Link href={friend.href} target="_blank">
-                        Learn more
-                      </Link>
-                    </Button>
-                  </div>
-                </CardBasic>
-              );
-            })}
+            {data.data?.map((friend) => (
+              <CardBasic key={friend.name}>
+                <TypographyH3>
+                  <Link href={friend.href}>{friend.name}</Link>
+                </TypographyH3>
+                <SectionDescription className="mt-4">
+                  {friend.description}
+                </SectionDescription>
+                <div className="mt-4">
+                  <Button asChild>
+                    <Link href={friend.href} target="_blank">
+                      Learn more
+                    </Link>
+                  </Button>
+                </div>
+              </CardBasic>
+            ))}
           </div>
         </div>
 
         <FinalCTA />
         <Footer />
-      </>
+      </LandingLinguiProvider>
     );
   } catch (error) {
     console.error(error);

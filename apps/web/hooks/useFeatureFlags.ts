@@ -1,48 +1,47 @@
+import { useFeatureFlagEnabled } from "posthog-js/react";
+import { env } from "@/env";
 import {
-  useFeatureFlagEnabled,
-  useFeatureFlagVariantKey,
-} from "posthog-js/react";
+  INTEGRATION_ACTION_FEATURE_FLAG,
+  isIntegrationActionGloballyEnabled,
+} from "@/utils/integration-action";
 
 export function useCleanerEnabled() {
-  return useFeatureFlagEnabled("inbox-cleaner");
+  const posthogEnabled = useFeatureFlagEnabled("inbox-cleaner");
+  return env.NEXT_PUBLIC_CLEANER_ENABLED || posthogEnabled;
 }
 
-const HERO_FLAG_NAME = "hero-copy-7";
-
-export type HeroVariant = "control" | "clean-up-in-minutes";
-
-export function useHeroVariant() {
-  return (useFeatureFlagVariantKey(HERO_FLAG_NAME) as HeroVariant) || "control";
+export function useFollowUpRemindersEnabled() {
+  const posthogEnabled = useFeatureFlagEnabled("follow-up-reminders");
+  return env.NEXT_PUBLIC_FOLLOW_UP_REMINDERS_ENABLED || posthogEnabled;
 }
 
-export function useHeroVariantEnabled() {
-  return useFeatureFlagEnabled(HERO_FLAG_NAME);
+export function useMeetingBriefsEnabled() {
+  return env.NEXT_PUBLIC_MEETING_BRIEFS_ENABLED;
 }
 
-export type PricingVariant = "control" | "basic-business" | "business-basic";
-
-export function usePricingVariant() {
-  return (
-    (useFeatureFlagVariantKey("pricing-options-2") as PricingVariant) ||
-    "control"
-  );
+export function useMeetingRecorderEnabled() {
+  return env.NEXT_PUBLIC_MEETING_RECORDER_ENABLED;
 }
 
-export type PricingFrequencyDefault = "control" | "monthly";
-
-export function usePricingFrequencyDefault() {
-  return (
-    (useFeatureFlagVariantKey(
-      "pricing-frequency-default",
-    ) as PricingFrequencyDefault) || "control"
-  );
+// Returns undefined while the PostHog flag is still loading
+export function useIntegrationsEnabled(): boolean | undefined {
+  const posthogEnabled = useFeatureFlagEnabled("integrations");
+  if (env.NEXT_PUBLIC_INTEGRATIONS_ENABLED) return true;
+  if (!env.NEXT_PUBLIC_POSTHOG_KEY) return false;
+  return posthogEnabled;
 }
 
-export type TestimonialsVariant = "control" | "senja-widget";
+export function useIntegrationActionsEnabled(): boolean {
+  const posthogEnabled = useFeatureFlagEnabled(INTEGRATION_ACTION_FEATURE_FLAG);
+  return isIntegrationActionGloballyEnabled() || posthogEnabled === true;
+}
 
-export function useTestimonialsVariant() {
-  return (
-    (useFeatureFlagVariantKey("testimonials") as TestimonialsVariant) ||
-    "control"
-  );
+export function useBookingLinksEnabled() {
+  const posthogEnabled = useFeatureFlagEnabled("booking-links");
+  return env.NEXT_PUBLIC_BOOKING_LINKS_ENABLED || posthogEnabled;
+}
+
+export function useTeamsEnabled() {
+  const posthogEnabled = useFeatureFlagEnabled("microsoft-teams");
+  return env.NEXT_PUBLIC_TEAMS_ENABLED || posthogEnabled;
 }

@@ -3,6 +3,7 @@
 import { useCallback, useState } from "react";
 import useSWR from "swr";
 import { Plus, Trash2 } from "lucide-react";
+import { Trans, useLingui } from "@lingui/react/macro";
 import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
 import {
@@ -25,6 +26,12 @@ import { toastError, toastSuccess } from "@/components/Toast";
 import { LoadingContent } from "@/components/LoadingContent";
 import { formatDateSimple } from "@/utils/date";
 import { ConfirmDialog } from "@/components/ConfirmDialog";
+import {
+  Empty,
+  EmptyHeader,
+  EmptyTitle,
+  EmptyDescription,
+} from "@/components/ui/empty";
 import { KnowledgeForm } from "@/app/(app)/[emailAccountId]/assistant/knowledge/KnowledgeForm";
 import { useAccount } from "@/providers/EmailAccountProvider";
 import type { GetKnowledgeResponse } from "@/app/api/knowledge/route";
@@ -53,13 +60,17 @@ export function KnowledgeBase() {
         <DialogTrigger asChild>
           <Button size="sm">
             <Plus className="mr-2 h-4 w-4" />
-            Add
+            <Trans>Add</Trans>
           </Button>
         </DialogTrigger>
         <DialogContent className="max-w-2xl">
           <DialogHeader>
             <DialogTitle>
-              {editingItem ? "Edit Knowledge" : "Add Knowledge"}
+              {editingItem ? (
+                <Trans>Edit Knowledge</Trans>
+              ) : (
+                <Trans>Add Knowledge</Trans>
+              )}
             </DialogTitle>
           </DialogHeader>
           <KnowledgeForm
@@ -76,8 +87,12 @@ export function KnowledgeBase() {
           <Table>
             <TableHeader>
               <TableRow>
-                <TableHead>Title</TableHead>
-                <TableHead>Last Updated</TableHead>
+                <TableHead>
+                  <Trans>Title</Trans>
+                </TableHead>
+                <TableHead>
+                  <Trans>Last Updated</Trans>
+                </TableHead>
                 <TableHead />
               </TableRow>
             </TableHeader>
@@ -85,20 +100,20 @@ export function KnowledgeBase() {
               {data?.items.length === 0 ? (
                 <TableRow>
                   <TableCell colSpan={3}>
-                    <div className="mx-auto my-8 max-w-prose text-center">
-                      <strong className="text-left">Notes:</strong>
-                      <ul className="mt-2 list-disc space-y-1 text-left">
-                        <li>
-                          Placing all knowledge in one entry is perfectly fine.
-                        </li>
-                        <li>
-                          When our AI drafts replies it also has access to
-                          previous conversations with the person you're talking
-                          to.
-                        </li>
-                        <li>This information is only used to draft replies.</li>
-                      </ul>
-                    </div>
+                    <Empty className="border-0">
+                      <EmptyHeader>
+                        <EmptyTitle>
+                          <Trans>No knowledge entries yet</Trans>
+                        </EmptyTitle>
+                        <EmptyDescription>
+                          <Trans>
+                            Add information about your work, projects, or
+                            preferences. The assistant uses this when drafting
+                            replies.
+                          </Trans>
+                        </EmptyDescription>
+                      </EmptyHeader>
+                    </Empty>
                   </TableCell>
                 </TableRow>
               ) : (
@@ -131,16 +146,19 @@ function KnowledgeTableRow({
   onDelete: () => void;
   emailAccountId: string;
 }) {
+  const { t, i18n } = useLingui();
   const [isDeleting, setIsDeleting] = useState(false);
 
   return (
     <TableRow>
       <TableCell>{item.title}</TableCell>
-      <TableCell>{formatDateSimple(new Date(item.updatedAt))}</TableCell>
+      <TableCell>
+        {formatDateSimple(new Date(item.updatedAt), i18n.locale)}
+      </TableCell>
       <TableCell className="text-right">
         <div className="flex items-center justify-end gap-2">
           <Button variant="outline" size="sm" onClick={onEdit}>
-            Edit
+            <Trans>Edit</Trans>
           </Button>
           <ConfirmDialog
             trigger={
@@ -148,9 +166,9 @@ function KnowledgeTableRow({
                 <Trash2 className="h-4 w-4" />
               </Button>
             }
-            title="Delete Knowledge Base Entry"
-            description={`Are you sure you want to delete "${item.title}"? This action cannot be undone.`}
-            confirmText="Delete"
+            title={t`Delete Knowledge Base Entry`}
+            description={t`Are you sure you want to delete "${item.title}"? This action cannot be undone.`}
+            confirmText={t`Delete`}
             onConfirm={async () => {
               try {
                 setIsDeleting(true);
@@ -159,13 +177,13 @@ function KnowledgeTableRow({
                 });
                 if (result?.serverError) {
                   toastError({
-                    title: "Error deleting knowledge base entry",
+                    title: t`Error deleting knowledge base entry`,
                     description: result.serverError || "",
                   });
                   return;
                 }
                 toastSuccess({
-                  description: "Knowledge base entry deleted successfully",
+                  description: t`Knowledge base entry deleted successfully`,
                 });
                 onDelete();
               } finally {

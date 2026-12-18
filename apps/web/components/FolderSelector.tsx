@@ -1,3 +1,5 @@
+import { Trans, useLingui } from "@lingui/react/macro";
+import type { WheelEvent } from "react";
 import { useState } from "react";
 import {
   Check,
@@ -26,11 +28,11 @@ import { FOLDER_SEPARATOR, type OutlookFolder } from "@/utils/outlook/folders";
 import type { FieldError } from "react-hook-form";
 
 interface FolderItemProps {
+  displayPath?: string;
   folder: OutlookFolder;
   level: number;
-  value: { name: string; id: string };
   onSelect: (folderId: string) => void;
-  displayPath?: string;
+  value: { name: string; id: string };
 }
 
 function FolderItem({
@@ -79,12 +81,12 @@ function FolderItem({
 }
 
 interface FolderSelectorProps {
+  error?: FieldError;
   folders: OutlookFolder[];
   isLoading: boolean;
-  value: { name: string; id: string };
   onChangeValue: (value: { name: string; id: string }) => void;
   placeholder?: string;
-  error?: FieldError;
+  value: { name: string; id: string };
 }
 
 export function FolderSelector({
@@ -92,9 +94,10 @@ export function FolderSelector({
   isLoading,
   value,
   onChangeValue,
-  placeholder = "Select a folder...",
+  placeholder,
   error,
 }: FolderSelectorProps) {
+  const { t } = useLingui();
   const [open, setOpen] = useState(false);
   const [searchQuery, setSearchQuery] = useState("");
 
@@ -192,7 +195,7 @@ export function FolderSelector({
   };
 
   return (
-    <div>
+    <div className="relative">
       <Popover open={open} onOpenChange={setOpen}>
         <PopoverTrigger asChild>
           <Button
@@ -202,49 +205,42 @@ export function FolderSelector({
             className="w-full justify-between"
             disabled={isLoading}
           >
-            <div className="flex items-center gap-2 flex-1">
+            <div
+              className={cn(
+                "flex items-center gap-2 flex-1 min-w-0",
+                value.id && !isLoading && "pr-7",
+              )}
+            >
               {isLoading ? (
                 <>
                   <Loader2 className="h-4 w-4 animate-spin" />
-                  <span>Loading folders...</span>
+                  <span>
+                    <Trans>Loading folders...</Trans>
+                  </span>
                 </>
               ) : value.id ? (
-                <div className="flex items-center gap-2">
-                  <FolderIcon className="h-4 w-4" />
-                  <span>{value.name || selectedFolder?.displayName || ""}</span>
+                <div className="flex min-w-0 items-center gap-2">
+                  <FolderIcon className="h-4 w-4 shrink-0" />
+                  <span className="truncate">
+                    {value.name || selectedFolder?.displayName || ""}
+                  </span>
                 </div>
               ) : (
-                placeholder
+                (placeholder ?? t`Select a folder...`)
               )}
             </div>
-            <div className="flex items-center gap-1">
-              {value.id && !isLoading && (
-                <Button
-                  variant="ghost"
-                  size="sm"
-                  className="h-6 w-6 p-0 hover:bg-muted"
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    onChangeValue({ name: "", id: "" });
-                  }}
-                  title="Clear folder selection"
-                >
-                  <X className="h-3 w-3" />
-                </Button>
-              )}
-              <ChevronsUpDown className="h-4 w-4 shrink-0 opacity-50" />
-            </div>
+            <ChevronsUpDown className="h-4 w-4 shrink-0 opacity-50" />
           </Button>
         </PopoverTrigger>
         <PopoverContent className="w-[var(--radix-popover-trigger-width)] p-0">
           <Command>
             <CommandInput
-              placeholder="Search folders..."
+              placeholder={t`Search folders...`}
               value={searchQuery}
               onValueChange={setSearchQuery}
             />
             <CommandList
-              onWheelCapture={(e) => {
+              onWheelCapture={(e: WheelEvent<HTMLDivElement>) => {
                 e.preventDefault();
                 e.currentTarget.scrollTop += e.deltaY;
               }}
@@ -252,24 +248,26 @@ export function FolderSelector({
               {isLoading ? (
                 <div className="flex items-center justify-center py-6">
                   <Loader2 className="h-4 w-4 animate-spin mr-2" />
-                  <span>Loading folders...</span>
+                  <span>
+                    <Trans>Loading folders...</Trans>
+                  </span>
                 </div>
               ) : (
                 <>
-                  <CommandEmpty>No folder found.</CommandEmpty>
+                  <CommandEmpty>
+                    <Trans>No folder found.</Trans>
+                  </CommandEmpty>
                   <CommandGroup>
-                    {filteredFolders.map(({ folder, displayPath }) => {
-                      return (
-                        <FolderItem
-                          key={folder.id}
-                          folder={folder}
-                          level={0}
-                          value={value}
-                          onSelect={handleFolderSelect}
-                          displayPath={displayPath}
-                        />
-                      );
-                    })}
+                    {filteredFolders.map(({ folder, displayPath }) => (
+                      <FolderItem
+                        key={folder.id}
+                        folder={folder}
+                        level={0}
+                        value={value}
+                        onSelect={handleFolderSelect}
+                        displayPath={displayPath}
+                      />
+                    ))}
                   </CommandGroup>
                 </>
               )}
@@ -277,6 +275,19 @@ export function FolderSelector({
           </Command>
         </PopoverContent>
       </Popover>
+      {value.id && !isLoading && (
+        <Button
+          type="button"
+          variant="ghost"
+          size="icon2xs"
+          className="absolute right-9 top-2 hover:bg-muted"
+          onClick={() => onChangeValue({ name: "", id: "" })}
+          aria-label={t`Clear folder selection`}
+          title={t`Clear folder selection`}
+        >
+          <X className="h-3 w-3" />
+        </Button>
+      )}
       {error && (
         <div className="mt-1 text-sm text-red-600 dark:text-red-400">
           {error.message}

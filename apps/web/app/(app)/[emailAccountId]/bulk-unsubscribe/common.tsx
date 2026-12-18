@@ -1,33 +1,33 @@
 "use client";
 
 import type React from "react";
-import clsx from "clsx";
+import { useState } from "react";
+import type { MessageDescriptor } from "@lingui/core";
+import { msg } from "@lingui/core/macro";
+import { Trans, useLingui } from "@lingui/react/macro";
 import Link from "next/link";
 import {
   ArchiveIcon,
-  ArchiveXIcon,
-  BadgeCheckIcon,
+  ArchiveRestoreIcon,
+  BanIcon,
+  CheckIcon,
   ChevronDownIcon,
   ChevronUpIcon,
-  ChevronsUpDownIcon,
-  ExpandIcon,
   ExternalLinkIcon,
-  MailMinusIcon,
+  EyeIcon,
   MoreHorizontalIcon,
   TagIcon,
+  ThumbsUpIcon,
   TrashIcon,
 } from "lucide-react";
 import { type PostHog, usePostHog } from "posthog-js/react";
 import type { UserResponse } from "@/app/api/user/me/route";
 import { Button } from "@/components/ui/button";
 import { ButtonLoader } from "@/components/Loading";
-import { Tooltip } from "@/components/Tooltip";
-import { Separator } from "@/components/ui/separator";
 import {
   DropdownMenu,
   DropdownMenuContent,
   DropdownMenuItem,
-  DropdownMenuLabel,
   DropdownMenuPortal,
   DropdownMenuSeparator,
   DropdownMenuSub,
@@ -35,26 +35,40 @@ import {
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
 import {
-  PremiumTooltip,
-  PremiumTooltipContent,
-} from "@/components/PremiumAlert";
+  Sheet,
+  SheetContent,
+  SheetHeader,
+  SheetTitle,
+} from "@/components/ui/sheet";
+import { useIsMobile } from "@/hooks/use-mobile";
+import { PremiumTooltip } from "@/components/PremiumAlert";
 import { NewsletterStatus } from "@/generated/prisma/enums";
 import { toastError, toastSuccess } from "@/components/Toast";
-import { createFilterAction } from "@/utils/actions/mail";
-import { getGmailSearchUrl } from "@/utils/url";
+import { createFilterAction, deleteFilterAction } from "@/utils/actions/mail";
+import { setSenderStatusAction } from "@/utils/actions/unsubscriber";
+import { assertActionSucceeded, captureException } from "@/utils/error";
+import { getGmailFilterSettingsUrl, getGmailSearchUrl } from "@/utils/url";
+import { extractNameFromEmail } from "@/utils/email";
+import { Badge } from "@/components/ui/badge";
 import type { Row } from "@/app/(app)/[emailAccountId]/bulk-unsubscribe/types";
+import type { NewsletterFilterType } from "@/app/(app)/[emailAccountId]/bulk-unsubscribe/types";
 import {
   useUnsubscribe,
-  useAutoArchive,
   useApproveButton,
   useBulkArchive,
   useBulkDelete,
+  useBulkAutoArchive,
 } from "@/app/(app)/[emailAccountId]/bulk-unsubscribe/hooks";
+import { ResubscribeDialog } from "@/app/(app)/[emailAccountId]/bulk-unsubscribe/ResubscribeDialog";
 import { LabelsSubMenu } from "@/components/LabelsSubMenu";
-import type { EmailLabel } from "@/providers/EmailProvider";
+import type { EmailLabel } from "@/providers/email-label-types";
 import { useAccount } from "@/providers/EmailAccountProvider";
-import { isGoogleProvider } from "@/utils/email/provider-types";
-import { getEmailTerminology } from "@/utils/terminology";
+import {
+  isGoogleProvider,
+  isMicrosoftProvider,
+} from "@/utils/email/provider-types";
+import { Tooltip } from "@/components/Tooltip";
+import { cn } from "@/utils";
 
 export function ActionCell<T extends Row>({
   item,
@@ -66,77 +80,74 @@ export function ActionCell<T extends Row>({
   openPremiumModal,
   userEmail,
   emailAccountId,
+  filter,
 }: {
   item: T;
   hasUnsubscribeAccess: boolean;
   mutate: () => Promise<void>;
   refetchPremium: () => Promise<UserResponse | null | undefined>;
-  onOpenNewsletter: (row: T) => void;
+  onOpenNewsletter?: (row: T) => void;
   selected: boolean;
   labels: EmailLabel[];
   openPremiumModal: () => void;
   userEmail: string;
   emailAccountId: string;
+  filter: NewsletterFilterType;
 }) {
+  const { i18n } = useLingui();
   const posthog = usePostHog();
+
+  const status = item.status ? senderStatusBadges[item.status] : undefined;
 
   return (
     <>
-      <PremiumTooltip
-        showTooltip={!hasUnsubscribeAccess}
-        openModal={openPremiumModal}
-      >
-        <UnsubscribeButton
-          item={item}
-          hasUnsubscribeAccess={hasUnsubscribeAccess}
-          mutate={mutate}
-          posthog={posthog}
-          refetchPremium={refetchPremium}
-          emailAccountId={emailAccountId}
-        />
-      </PremiumTooltip>
-      <Tooltip
-        contentComponent={
-          !hasUnsubscribeAccess ? (
-            <PremiumTooltipContent openModal={openPremiumModal} />
-          ) : undefined
-        }
-        content={
-          hasUnsubscribeAccess
-            ? "Auto archive emails using Gmail filters."
-            : undefined
-        }
-      >
-        <AutoArchiveButton
-          item={item}
-          hasUnsubscribeAccess={hasUnsubscribeAccess}
-          mutate={mutate}
-          posthog={posthog}
-          refetchPremium={refetchPremium}
-          labels={labels}
-          emailAccountId={emailAccountId}
-        />
-      </Tooltip>
-      <Tooltip
-        contentComponent={
-          !hasUnsubscribeAccess ? (
-            <PremiumTooltipContent openModal={openPremiumModal} />
-          ) : undefined
-        }
-        content={
-          hasUnsubscribeAccess
-            ? "Approve to filter it from the list."
-            : undefined
-        }
-      >
-        <ApproveButton
-          item={item}
-          hasUnsubscribeAccess={hasUnsubscribeAccess}
-          mutate={mutate}
-          posthog={posthog}
-          emailAccountId={emailAccountId}
-        />
-      </Tooltip>
+      {status ? (
+        <>
+          <Badge variant={status.variant} size="sm" className="h-6">
+            {i18n._(status.label)}
+          </Badge>
+          {item.status === NewsletterStatus.UNSUBSCRIBED ? (
+            <UnsubscribeButton
+              item={item}
+              hasUnsubscribeAccess={hasUnsubscribeAccess}
+              mutate={mutate}
+              posthog={posthog}
+              refetchPremium={refetchPremium}
+              emailAccountId={emailAccountId}
+            />
+          ) : (
+            <MoveToReviewButton
+              item={item}
+              mutate={mutate}
+              emailAccountId={emailAccountId}
+            />
+          )}
+        </>
+      ) : (
+        <>
+          <ApproveButton
+            item={item}
+            hasUnsubscribeAccess={hasUnsubscribeAccess}
+            mutate={mutate}
+            posthog={posthog}
+            emailAccountId={emailAccountId}
+            filter={filter}
+          />
+          <PremiumTooltip
+            showTooltip={!hasUnsubscribeAccess}
+            openModal={openPremiumModal}
+          >
+            <UnsubscribeButton
+              item={item}
+              hasUnsubscribeAccess={hasUnsubscribeAccess}
+              mutate={mutate}
+              posthog={posthog}
+              refetchPremium={refetchPremium}
+              emailAccountId={emailAccountId}
+            />
+          </PremiumTooltip>
+        </>
+      )}
       <MoreDropdown
         onOpenNewsletter={onOpenNewsletter}
         item={item}
@@ -145,6 +156,10 @@ export function ActionCell<T extends Row>({
         labels={labels}
         posthog={posthog}
         mutate={mutate}
+        hasUnsubscribeAccess={hasUnsubscribeAccess}
+        refetchPremium={refetchPremium}
+        filter={filter}
+        openPremiumModal={openPremiumModal}
       />
     </>
   );
@@ -165,78 +180,15 @@ function UnsubscribeButton<T extends Row>({
   posthog: PostHog;
   emailAccountId: string;
 }) {
-  const { unsubscribeLoading, onUnsubscribe, unsubscribeLink } = useUnsubscribe(
-    {
-      item,
-      hasUnsubscribeAccess,
-      mutate,
-      posthog,
-      refetchPremium,
-      emailAccountId,
-    },
-  );
+  const { t } = useLingui();
+  const [resubscribeDialogOpen, setResubscribeDialogOpen] = useState(false);
 
-  const hasUnsubscribeLink = unsubscribeLink !== "#";
-
-  return (
-    <Button
-      size="sm"
-      variant={
-        item.status === NewsletterStatus.UNSUBSCRIBED ? "red" : "secondary"
-      }
-      asChild
-    >
-      <Link
-        href={unsubscribeLink}
-        target={hasUnsubscribeLink ? "_blank" : undefined}
-        onClick={onUnsubscribe}
-        rel="noreferrer"
-      >
-        {unsubscribeLoading && <ButtonLoader />}
-        <span className="hidden xl:block">
-          {hasUnsubscribeLink ? "Unsubscribe" : "Block"}
-        </span>
-        <span className="block xl:hidden">
-          <Tooltip
-            content={
-              hasUnsubscribeLink
-                ? "Unsubscribe from emails from this sender"
-                : "This sender does not have an unsubscribe link, but we can still block all emails from this sender and automatically archive them for you."
-            }
-          >
-            <MailMinusIcon className="size-4" />
-          </Tooltip>
-        </span>
-      </Link>
-    </Button>
-  );
-}
-
-function AutoArchiveButton<T extends Row>({
-  item,
-  hasUnsubscribeAccess,
-  mutate,
-  posthog,
-  refetchPremium,
-  labels,
-  emailAccountId,
-}: {
-  item: T;
-  hasUnsubscribeAccess: boolean;
-  mutate: () => Promise<void>;
-  posthog: PostHog;
-  refetchPremium: () => Promise<UserResponse | null | undefined>;
-  labels: EmailLabel[];
-  emailAccountId: string;
-}) {
-  const { provider } = useAccount();
-  const terminology = getEmailTerminology(provider);
   const {
-    autoArchiveLoading,
-    onAutoArchive,
-    onAutoArchiveAndLabel,
-    onDisableAutoArchive,
-  } = useAutoArchive({
+    unsubscribeLoading,
+    onUnsubscribe,
+    unsubscribeLink,
+    hasAutomaticUnsubscribe,
+  } = useUnsubscribe({
     item,
     hasUnsubscribeAccess,
     mutate,
@@ -245,99 +197,91 @@ function AutoArchiveButton<T extends Row>({
     emailAccountId,
   });
 
-  return (
-    <div
-      className={clsx(
-        "flex h-min items-center gap-1 rounded-md text-secondary-foreground",
-        item.autoArchived ? "bg-blue-100 dark:bg-blue-800" : "bg-secondary",
-      )}
-    >
-      <Button
-        variant={
-          item.status === NewsletterStatus.AUTO_ARCHIVED || item.autoArchived
-            ? "blue"
-            : "secondary"
-        }
-        className="px-3 shadow-none"
-        size="sm"
-        onClick={onAutoArchive}
-        disabled={!hasUnsubscribeAccess}
-      >
-        {autoArchiveLoading && <ButtonLoader />}
-        <span className="hidden xl:block">Skip Inbox</span>
-        <span className="block xl:hidden">
-          <Tooltip content="Skip Inbox">
-            <ArchiveIcon className="size-4" />
-          </Tooltip>
-        </span>
-      </Button>
-      <Separator orientation="vertical" className="h-[20px]" />
-      <DropdownMenu>
-        <DropdownMenuTrigger asChild>
-          <Button
-            variant={
-              item.status === NewsletterStatus.AUTO_ARCHIVED ||
-              item.autoArchived
-                ? "blue"
-                : "secondary"
-            }
-            className="px-2 shadow-none"
-            size="sm"
-            disabled={!hasUnsubscribeAccess}
-          >
-            <ChevronDownIcon className="size-4 text-secondary-foreground" />
-          </Button>
-        </DropdownMenuTrigger>
-        <DropdownMenuContent
-          align="end"
-          alignOffset={-5}
-          className="max-h-[415px] w-[220px] overflow-auto"
-          forceMount
-          onKeyDown={(e) => {
-            e.stopPropagation();
-          }}
-        >
-          {item.autoArchived?.id && (
-            <>
-              <DropdownMenuItem
-                onClick={async () => {
-                  posthog.capture("Clicked Disable Auto Archive");
-                  onDisableAutoArchive();
-                }}
-              >
-                <ArchiveXIcon className="mr-2 size-4" /> Disable Skip Inbox
-              </DropdownMenuItem>
-              <DropdownMenuSeparator />
-            </>
-          )}
+  const hasUnsubscribeLink = unsubscribeLink !== "#";
+  const isUnsubscribed = item.status === NewsletterStatus.UNSUBSCRIBED;
 
-          <DropdownMenuLabel>
-            Skip Inbox and {terminology.label.action}
-          </DropdownMenuLabel>
-          <DropdownMenuSeparator />
-          {labels.map((label) => {
-            return (
-              <DropdownMenuItem
-                key={label.id}
-                onClick={async () => {
-                  posthog.capture("Clicked Auto Archive and Label");
-                  await onAutoArchiveAndLabel(label.id!, label.name!);
-                }}
-              >
-                {label.name}
-              </DropdownMenuItem>
-            );
-          })}
-          {!labels.length && (
-            <DropdownMenuItem>
-              You do not have any {terminology.label.plural}. Create one in your
-              email client first to auto
-              {terminology.label.action} emails.
-            </DropdownMenuItem>
-          )}
-        </DropdownMenuContent>
-      </DropdownMenu>
-    </div>
+  const buttonText = isUnsubscribed
+    ? t`Resubscribe`
+    : hasUnsubscribeLink
+      ? t`Unsubscribe`
+      : t`Block`;
+
+  const senderName = item.fromName || extractNameFromEmail(item.name);
+
+  const isBlock = !isUnsubscribed && !hasUnsubscribeLink;
+  const buttonClassName = cn(
+    "w-[120px] justify-center",
+    isBlock && "border-dashed",
+  );
+  const buttonContent = (
+    <>
+      {unsubscribeLoading ? (
+        <ButtonLoader />
+      ) : (
+        isBlock && <BanIcon className="mr-1.5 size-4 text-muted-foreground" />
+      )}
+      {buttonText}
+    </>
+  );
+
+  // Show Resubscribe button if unsubscribed, otherwise show Unsubscribe/Block button
+  const button =
+    isUnsubscribed || resubscribeDialogOpen ? (
+      <Button
+        size="sm"
+        variant="ghost"
+        className="text-muted-foreground"
+        onClick={() => setResubscribeDialogOpen(true)}
+      >
+        {unsubscribeLoading && <ButtonLoader />}
+        <Trans>Resubscribe</Trans>
+      </Button>
+    ) : hasAutomaticUnsubscribe ? (
+      // Unsubscribing happens here, so opening the sender's page would only
+      // hand the reader work we are about to do for them.
+      <Button
+        size="sm"
+        variant="outline"
+        className={buttonClassName}
+        onClick={onUnsubscribe}
+        disabled={unsubscribeLoading}
+      >
+        {buttonContent}
+      </Button>
+    ) : (
+      <Button size="sm" variant="outline" className={buttonClassName} asChild>
+        <Link
+          href={unsubscribeLink}
+          target={hasUnsubscribeLink ? "_blank" : undefined}
+          onClick={onUnsubscribe}
+          rel="noopener noreferrer"
+        >
+          {buttonContent}
+        </Link>
+      </Button>
+    );
+
+  return (
+    <>
+      {isBlock && hasUnsubscribeAccess ? (
+        <Tooltip
+          content={t`No unsubscribe link: future emails will be archived automatically`}
+        >
+          {button}
+        </Tooltip>
+      ) : (
+        button
+      )}
+
+      <ResubscribeDialog
+        open={resubscribeDialogOpen}
+        onOpenChange={setResubscribeDialogOpen}
+        senderName={senderName}
+        senderEmail={item.name}
+        emailAccountId={emailAccountId}
+        mutate={mutate}
+      />
+    </>
   );
 }
 
@@ -347,36 +291,80 @@ function ApproveButton<T extends Row>({
   mutate,
   posthog,
   emailAccountId,
+  filter,
 }: {
   item: T;
   hasUnsubscribeAccess: boolean;
   mutate: () => Promise<void>;
   posthog: PostHog;
   emailAccountId: string;
+  filter: NewsletterFilterType;
 }) {
-  const { approveLoading, onApprove } = useApproveButton({
+  const { t } = useLingui();
+  const { onApprove } = useApproveButton({
     item,
     mutate,
     posthog,
     emailAccountId,
+    filter,
   });
+
+  return (
+    <Tooltip content={t`Keep getting these emails`}>
+      <Button
+        size="sm"
+        variant="ghost"
+        className="text-muted-foreground"
+        onClick={onApprove}
+        disabled={!hasUnsubscribeAccess}
+      >
+        <ThumbsUpIcon className="mr-1.5 size-4" />
+        <Trans>Keep</Trans>
+      </Button>
+    </Tooltip>
+  );
+}
+
+function MoveToReviewButton<T extends Row>({
+  item,
+  mutate,
+  emailAccountId,
+}: {
+  item: T;
+  mutate: () => Promise<void>;
+  emailAccountId: string;
+}) {
+  const { t } = useLingui();
+  const [loading, setLoading] = useState(false);
+
+  const onMoveToReview = async () => {
+    setLoading(true);
+    try {
+      const result = await setSenderStatusAction(emailAccountId, {
+        senderEmail: item.name,
+        status: null,
+      });
+      assertActionSucceeded(result);
+      toastSuccess({ description: t`Moved ${item.name} to review` });
+      await mutate();
+    } catch (error) {
+      captureException(error);
+      toastError({ description: t`Failed to update sender status` });
+    } finally {
+      setLoading(false);
+    }
+  };
 
   return (
     <Button
       size="sm"
-      variant={
-        item.status === NewsletterStatus.APPROVED ? "green" : "secondary"
-      }
-      onClick={onApprove}
-      disabled={!hasUnsubscribeAccess}
-      loading={approveLoading}
+      variant="ghost"
+      className="text-muted-foreground"
+      onClick={onMoveToReview}
+      disabled={loading}
     >
-      <span className="hidden 2xl:block">Keep</span>
-      <span className="block 2xl:hidden">
-        <Tooltip content="Keep">
-          <BadgeCheckIcon className="size-4" />
-        </Tooltip>
-      </span>
+      {loading && <ButtonLoader />}
+      <Trans>Move to review</Trans>
     </Button>
   );
 }
@@ -389,6 +377,10 @@ export function MoreDropdown<T extends Row>({
   labels,
   posthog,
   mutate,
+  hasUnsubscribeAccess,
+  refetchPremium,
+  filter,
+  openPremiumModal,
 }: {
   onOpenNewsletter?: (row: T) => void;
   item: T;
@@ -396,114 +388,247 @@ export function MoreDropdown<T extends Row>({
   emailAccountId: string;
   labels: EmailLabel[];
   posthog: PostHog;
-  mutate: () => Promise<void>;
+  mutate: () => Promise<unknown>;
+  hasUnsubscribeAccess?: boolean;
+  refetchPremium?: () => Promise<UserResponse | null | undefined>;
+  filter?: NewsletterFilterType;
+  openPremiumModal?: () => void;
 }) {
+  const { t } = useLingui();
   const { provider } = useAccount();
-  const terminology = getEmailTerminology(provider);
+  const isOutlook = isMicrosoftProvider(provider);
+  const isMobile = useIsMobile();
+  const [labelSheetOpen, setLabelSheetOpen] = useState(false);
   const { onBulkArchive, isBulkArchiving } = useBulkArchive({
-    mutate,
     posthog,
     emailAccountId,
+    mutate,
   });
   const { onBulkDelete, isBulkDeleting } = useBulkDelete({
     mutate,
     posthog,
     emailAccountId,
   });
+  const { onBulkAutoArchive } = useBulkAutoArchive({
+    hasUnsubscribeAccess: hasUnsubscribeAccess ?? false,
+    mutate,
+    refetchPremium: refetchPremium ?? noopRefetchPremium,
+    emailAccountId,
+    filter: filter ?? "all",
+  });
+  const showAutoArchive = typeof hasUnsubscribeAccess === "boolean";
+
+  const handleLabelClick = async (label: EmailLabel) => {
+    const activeFilter = getActiveLabelFilter(item, label);
+
+    if (activeFilter) {
+      const res = await deleteFilterAction(emailAccountId, {
+        id: activeFilter.id,
+      });
+      if (res?.serverError) {
+        const serverError = res.serverError || "";
+        toastError({
+          title: t`Error`,
+          description: t`Failed to stop labeling ${item.name} as ${label.name}. ${serverError}`,
+        });
+      } else {
+        toastSuccess({
+          title: t`Success!`,
+          description: t`Stopped labeling ${item.name} as ${label.name}`,
+        });
+        await mutate();
+      }
+      return;
+    }
+
+    const res = await createFilterAction(emailAccountId, {
+      from: item.name,
+      gmailLabelId: label.id,
+    });
+    if (res?.serverError) {
+      const serverError = res.serverError || "";
+      toastError({
+        title: t`Error`,
+        description: t`Failed to add ${item.name} to ${label.name}. ${serverError}`,
+      });
+    } else {
+      toastSuccess({
+        title: t`Success!`,
+        description: t`Added ${item.name} to ${label.name}`,
+      });
+      await mutate();
+    }
+  };
+
+  const labelMenuLabel = isOutlook
+    ? t`Categorize future emails`
+    : t`Label future emails`;
 
   return (
-    <DropdownMenu>
-      <DropdownMenuTrigger asChild>
-        <Button aria-haspopup="true" size="icon" variant="ghost">
-          <MoreHorizontalIcon className="size-4" />
-          <span className="sr-only">Toggle menu</span>
-        </Button>
-      </DropdownMenuTrigger>
-      <DropdownMenuContent align="end">
-        {!!onOpenNewsletter && (
-          <DropdownMenuItem onClick={() => onOpenNewsletter(item)}>
-            <ExpandIcon className="mr-2 size-4" />
-            <span>View stats</span>
-          </DropdownMenuItem>
-        )}
-        {isGoogleProvider(provider) && (
-          <DropdownMenuItem asChild>
-            <Link
-              href={getGmailSearchUrl(item.name, userEmail)}
-              target="_blank"
-            >
-              <ExternalLinkIcon className="mr-2 size-4" />
-              <span>View in Gmail</span>
-            </Link>
-          </DropdownMenuItem>
-        )}
+    <>
+      <DropdownMenu>
+        <DropdownMenuTrigger asChild>
+          <Button aria-haspopup="true" size="icon" variant="ghost">
+            <MoreHorizontalIcon className="size-4" />
+            <span className="sr-only">
+              <Trans>Toggle menu</Trans>
+            </span>
+          </Button>
+        </DropdownMenuTrigger>
+        <DropdownMenuContent align="end">
+          {/* View section */}
+          {!!onOpenNewsletter && (
+            <DropdownMenuItem onClick={() => onOpenNewsletter(item)}>
+              <EyeIcon className="mr-2 size-4" />
+              <span>
+                <Trans>Preview emails</Trans>
+              </span>
+            </DropdownMenuItem>
+          )}
+          {isGoogleProvider(provider) && (
+            <DropdownMenuItem asChild>
+              <Link
+                href={getGmailSearchUrl(item.name, userEmail)}
+                target="_blank"
+              >
+                <ExternalLinkIcon className="mr-2 size-4" />
+                <span>
+                  <Trans>View in Gmail</Trans>
+                </span>
+              </Link>
+            </DropdownMenuItem>
+          )}
+          {isGoogleProvider(provider) && item.autoArchived && (
+            <DropdownMenuItem asChild>
+              <Link href={getGmailFilterSettingsUrl(userEmail)} target="_blank">
+                <ExternalLinkIcon className="mr-2 size-4" />
+                <span>
+                  <Trans>View auto-archive filter</Trans>
+                </span>
+              </Link>
+            </DropdownMenuItem>
+          )}
 
-        {/* <DropdownMenuSub>
-          <DropdownMenuSubTrigger>
-            <UserPlus className="mr-2 size-4" />
-            <span>Add sender to rule</span>
-          </DropdownMenuSubTrigger>
-          <DropdownMenuPortal>
-            <GroupsSubMenu sender={item.name} />
-          </DropdownMenuPortal>
-        </DropdownMenuSub> */}
+          <DropdownMenuSeparator />
 
-        <DropdownMenuSub>
-          <DropdownMenuSubTrigger>
-            <TagIcon className="mr-2 size-4" />
-            <span>{terminology.label.action} future emails</span>
-          </DropdownMenuSubTrigger>
-          <DropdownMenuPortal>
-            <LabelsSubMenu
-              labels={labels}
-              onClick={async (label) => {
-                const res = await createFilterAction(emailAccountId, {
-                  from: item.name,
-                  gmailLabelId: label.id,
-                });
-                if (res?.serverError) {
-                  toastError({
-                    title: "Error",
-                    description: `Failed to add ${item.name} to ${label.name}. ${res.serverError || ""}`,
-                  });
-                } else {
-                  toastSuccess({
-                    title: "Success!",
-                    description: `Added ${item.name} to ${label.name}`,
-                  });
+          {/* Organization section */}
+          {isMobile ? (
+            <DropdownMenuItem onSelect={() => setLabelSheetOpen(true)}>
+              <TagIcon className="mr-2 size-4" />
+              <span>{labelMenuLabel}</span>
+            </DropdownMenuItem>
+          ) : (
+            <DropdownMenuSub>
+              <DropdownMenuSubTrigger>
+                <TagIcon className="mr-2 size-4" />
+                <span>{labelMenuLabel}</span>
+              </DropdownMenuSubTrigger>
+              <DropdownMenuPortal>
+                <LabelsSubMenu
+                  labels={labels}
+                  onClick={handleLabelClick}
+                  isLabelActive={(label) =>
+                    Boolean(getActiveLabelFilter(item, label))
+                  }
+                />
+              </DropdownMenuPortal>
+            </DropdownMenuSub>
+          )}
+
+          <DropdownMenuSeparator />
+
+          {/* Bulk actions section */}
+          {showAutoArchive && (
+            <DropdownMenuItem
+              onClick={() => {
+                if (!hasUnsubscribeAccess) {
+                  openPremiumModal?.();
+                  return;
                 }
+
+                onBulkAutoArchive([item]);
               }}
-            />
-          </DropdownMenuPortal>
-        </DropdownMenuSub>
-
-        <DropdownMenuItem onClick={() => onBulkArchive([item])}>
-          {isBulkArchiving ? (
-            <ButtonLoader />
-          ) : (
-            <ArchiveIcon className="mr-2 size-4" />
+            >
+              <ArchiveRestoreIcon className="mr-2 size-4" />
+              <span>
+                <Trans>Auto-archive future emails</Trans>
+              </span>
+            </DropdownMenuItem>
           )}
-          <span>Archive all</span>
-        </DropdownMenuItem>
-        <DropdownMenuItem
-          onClick={() => {
-            const yes = confirm(
-              `Are you sure you want to delete all emails from ${item.name}?`,
-            );
-            if (!yes) return;
+          <DropdownMenuItem onClick={() => onBulkArchive([item])}>
+            {isBulkArchiving ? (
+              <ButtonLoader />
+            ) : (
+              <ArchiveIcon className="mr-2 size-4" />
+            )}
+            <span>
+              <Trans>Archive existing emails</Trans>
+            </span>
+          </DropdownMenuItem>
 
-            onBulkDelete([item]);
-          }}
-        >
-          {isBulkDeleting ? (
-            <ButtonLoader />
-          ) : (
-            <TrashIcon className="mr-2 size-4" />
-          )}
-          <span>Delete all</span>
-        </DropdownMenuItem>
-      </DropdownMenuContent>
-    </DropdownMenu>
+          <DropdownMenuSeparator />
+
+          <DropdownMenuItem
+            className="text-destructive focus:text-destructive"
+            onClick={() => {
+              const yes = confirm(
+                t`Are you sure you want to delete all emails from ${item.name}?`,
+              );
+              if (!yes) return;
+
+              onBulkDelete([item]);
+            }}
+          >
+            {isBulkDeleting ? (
+              <ButtonLoader />
+            ) : (
+              <TrashIcon className="mr-2 size-4" />
+            )}
+            <span>
+              <Trans>Delete all emails</Trans>
+            </span>
+          </DropdownMenuItem>
+        </DropdownMenuContent>
+      </DropdownMenu>
+
+      <Sheet open={labelSheetOpen} onOpenChange={setLabelSheetOpen}>
+        <SheetContent side="bottom" className="max-h-[80vh]">
+          <SheetHeader>
+            <SheetTitle>{labelMenuLabel}</SheetTitle>
+          </SheetHeader>
+          <div className="mt-4 max-h-[60vh] space-y-1 overflow-y-auto">
+            {labels.length ? (
+              labels.map((label) => {
+                const active = Boolean(getActiveLabelFilter(item, label));
+
+                return (
+                  <button
+                    key={label.id}
+                    type="button"
+                    className="flex w-full items-center justify-between gap-3 rounded-sm px-3 py-2 text-left text-sm hover:bg-accent"
+                    onClick={async () => {
+                      setLabelSheetOpen(false);
+                      await handleLabelClick(label);
+                    }}
+                  >
+                    <span className="truncate">{label.name}</span>
+                    {active && <CheckIcon className="size-4 text-primary" />}
+                  </button>
+                );
+              })
+            ) : (
+              <p className="px-3 py-2 text-sm text-muted-foreground">
+                {isOutlook ? (
+                  <Trans>You don't have any categories yet.</Trans>
+                ) : (
+                  <Trans>You don't have any labels yet.</Trans>
+                )}
+              </p>
+            )}
+          </div>
+        </SheetContent>
+      </Sheet>
+    </>
   );
 }
 
@@ -520,66 +645,56 @@ export function HeaderButton(props: {
       className="-ml-3 h-8 data-[state=open]:bg-accent"
       onClick={props.onClick}
     >
-      <span>{props.children}</span>
-      {props.sorted ? (
-        props.sortDirection === "asc" ? (
-          <ChevronUpIcon className="ml-2 size-4" />
-        ) : (
-          <ChevronDownIcon className="ml-2 size-4" />
-        )
+      <span
+        className={props.sorted ? "text-foreground" : "text-muted-foreground"}
+      >
+        {props.children}
+      </span>
+      {props.sorted && props.sortDirection === "asc" ? (
+        <ChevronUpIcon className="ml-2 size-4 text-foreground" />
       ) : (
-        <ChevronsUpDownIcon className="ml-2 size-4" />
+        <ChevronDownIcon
+          className={cn(
+            "ml-2 size-4",
+            props.sorted ? "text-foreground" : "text-muted-foreground/50",
+          )}
+        />
       )}
     </Button>
   );
 }
 
-// function GroupsSubMenu({ sender }: { sender: string }) {
-//   const { data, isLoading, error } = useSWR<GroupsResponse>("/api/user/group");
+const senderStatusBadges: Record<
+  NewsletterStatus,
+  { label: MessageDescriptor; variant: "success" | "info" | "muted" }
+> = {
+  [NewsletterStatus.UNSUBSCRIBED]: {
+    label: msg`Unsubscribed`,
+    variant: "success",
+  },
+  [NewsletterStatus.AUTO_ARCHIVED]: {
+    label: msg`Auto-archived`,
+    variant: "info",
+  },
+  [NewsletterStatus.APPROVED]: { label: msg`Kept`, variant: "muted" },
+};
 
-//   return (
-//     <DropdownMenuSubContent>
-//       {data &&
-//         (data.groups.length ? (
-//           data?.groups.map((group) => {
-//             return (
-//               <DropdownMenuItem
-//                 key={group.id}
-//                 onClick={async () => {
-//                   const result = await addGroupItemAction(emailAccountId, {
-//                     groupId: group.id,
-//                     type: GroupItemType.FROM,
-//                     value: sender,
-//                   });
+async function noopRefetchPremium() {
+  return null;
+}
 
-//                   if (result?.serverError) {
-//                     toastError({
-//                       description: `Failed to add ${sender} to ${group.name}. ${result.error}`,
-//                     });
-//                   } else {
-//                     toastSuccess({
-//                       title: "Success!",
-//                       description: `Added ${sender} to ${group.name}`,
-//                     });
-//                   }
-//                 }}
-//               >
-//                 {group.name}
-//               </DropdownMenuItem>
-//             );
-//           })
-//         ) : (
-//           <DropdownMenuItem>{`You don't have any groups yet.`}</DropdownMenuItem>
-//         ))}
-//       {isLoading && <DropdownMenuItem>Loading...</DropdownMenuItem>}
-//       {error && <DropdownMenuItem>Error loading groups</DropdownMenuItem>}
-//       <DropdownMenuSeparator />
-//       <DropdownMenuItem asChild>
-//         <Link href={prefixPath(emailAccountId, "/automation?tab=groups")} target="_blank">
-//           <PlusCircle className="mr-2 size-4" />
-//           <span>New Group</span>
-//         </Link>
-//       </DropdownMenuItem>
-//     </DropdownMenuSubContent>
-//   );
-// }
+function getActiveLabelFilter<T extends Row>(item: T, label: EmailLabel) {
+  const labelId = normalizeLabelValue(label.id);
+  const labelName = normalizeLabelValue(label.name);
+
+  return item.labelFilters?.find((filter) => {
+    if (!filter.id) return false;
+
+    const filterLabelId = normalizeLabelValue(filter.labelId);
+    return filterLabelId === labelId || filterLabelId === labelName;
+  });
+}
+
+function normalizeLabelValue(value: string) {
+  return value.trim().toLowerCase();
+}

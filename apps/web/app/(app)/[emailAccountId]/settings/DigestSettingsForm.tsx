@@ -1,24 +1,34 @@
-import { useCallback, useEffect, useState } from "react";
+import Link from "next/link";
+import { msg, plural } from "@lingui/core/macro";
+import { Trans, useLingui } from "@lingui/react/macro";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { useForm, type SubmitHandler } from "react-hook-form";
 import { useAction } from "next-safe-action/hooks";
 import { zodResolver } from "@hookform/resolvers/zod";
-import useSWR from "swr";
+import useSWR, { type KeyedMutator } from "swr";
 import { z } from "zod";
 import { Label } from "@/components/ui/label";
 import { Button } from "@/components/ui/button";
 import { TimePicker } from "@/components/TimePicker";
+import { Toggle } from "@/components/Toggle";
+import { MutedText } from "@/components/Typography";
 import { toastError, toastSuccess } from "@/components/Toast";
+import { getActionErrorMessage } from "@/utils/error";
 import { LoadingContent } from "@/components/LoadingContent";
 import { useRules } from "@/hooks/useRules";
+import { useEmailAccountFull } from "@/hooks/useEmailAccountFull";
 import { MultiSelectFilter } from "@/components/MultiSelectFilter";
+import { prefixPath } from "@/utils/path";
+import { updateDigestEmailDeliveryAction } from "@/utils/actions/messaging-channels";
 import {
   updateDigestItemsAction,
   updateDigestScheduleAction,
 } from "@/utils/actions/settings";
 import { ActionType } from "@/generated/prisma/enums";
 import { useAccount } from "@/providers/EmailAccountProvider";
-import type { GetDigestSettingsResponse } from "@/app/api/user/digest-settings/route";
 import type { GetDigestScheduleResponse } from "@/app/api/user/digest-schedule/route";
+import type { GetDigestStatusResponse } from "@/app/api/user/digest-status/route";
+import type { RulesResponse } from "@/app/api/user/rules/route";
 import { Skeleton } from "@/components/ui/skeleton";
 import {
   Select,
@@ -32,6 +42,9 @@ import {
   dayOfWeekToBitmask,
   bitmaskToDayOfWeek,
 } from "@/utils/schedule";
+import { getEstimatedDigestDeliveryAt } from "@/utils/digest/schedule";
+import { getAccountScopedKey } from "@/utils/swr";
+import { reconcileDigestSelection } from "@/app/(app)/[emailAccountId]/settings/digest-selection";
 
 const digestSettingsSchema = z.object({
   selectedItems: z.set(z.string()),
@@ -44,21 +57,27 @@ const digestSettingsSchema = z.object({
 type DigestSettingsFormValues = z.infer<typeof digestSettingsSchema>;
 
 const frequencies = [
-  { value: "daily", label: "Day" },
-  { value: "weekly", label: "Week" },
+  { value: "daily", label: msg`Day` },
+  { value: "weekly", label: msg`Week` },
 ];
 
 const daysOfWeek = [
-  { value: "0", label: "Sunday" },
-  { value: "1", label: "Monday" },
-  { value: "2", label: "Tuesday" },
-  { value: "3", label: "Wednesday" },
-  { value: "4", label: "Thursday" },
-  { value: "5", label: "Friday" },
-  { value: "6", label: "Saturday" },
+  { value: "0", label: msg`Sunday` },
+  { value: "1", label: msg`Monday` },
+  { value: "2", label: msg`Tuesday` },
+  { value: "3", label: msg`Wednesday` },
+  { value: "4", label: msg`Thursday` },
+  { value: "5", label: msg`Friday` },
+  { value: "6", label: msg`Saturday` },
 ];
 
-export function DigestSettingsForm() {
+export function DigestSettingsForm({
+  onSuccess,
+  showChannelsHint = true,
+}: {
+  onSuccess?: () => void;
+  showChannelsHint?: boolean;
+}) {
   const { emailAccountId } = useAccount();
   const {
     data: rules,
@@ -68,102 +87,128 @@ export function DigestSettingsForm() {
   } = useRules();
 
   const {
-    data: digestSettings,
-    isLoading: digestLoading,
-    error: digestError,
-    mutate: mutateDigestSettings,
-  } = useSWR<GetDigestSettingsResponse>("/api/user/digest-settings");
-
-  const {
-    data: scheduleData,
-    isLoading: scheduleLoading,
-    error: scheduleError,
-    mutate: mutateSchedule,
-  } = useSWR<GetDigestScheduleResponse>("/api/user/digest-schedule");
-
-  const isLoading = rulesLoading || digestLoading || scheduleLoading;
-  const error = rulesError || digestError || scheduleError;
-
-  const [selectedDigestItems, setSelectedDigestItems] = useState<Set<string>>(
-    new Set(),
+    data: digestStatus,
+    isLoading: digestStatusLoading,
+    error: digestStatusError,
+    mutate: mutateDigestStatus,
+  } = useSWR<GetDigestStatusResponse>(
+    getAccountScopedKey("/api/user/digest-status", emailAccountId),
   );
+
+  const isLoading = rulesLoading || digestStatusLoading;
+  const error = rulesError || digestStatusError;
+
+  return (
+    <LoadingContent
+      loading={isLoading}
+      error={error}
+      loadingComponent={<Skeleton className="min-h-[200px] w-full" />}
+    >
+      {rules && digestStatus && (
+        <LoadedDigestSettingsForm
+          emailAccountId={emailAccountId}
+          rules={rules}
+          digestStatus={digestStatus}
+          mutateRules={mutateRules}
+          mutateDigestStatus={mutateDigestStatus}
+          onSuccess={onSuccess}
+          showChannelsHint={showChannelsHint}
+        />
+      )}
+    </LoadingContent>
+  );
+}
+
+function LoadedDigestSettingsForm({
+  emailAccountId,
+  rules,
+  digestStatus,
+  mutateRules,
+  mutateDigestStatus,
+  onSuccess,
+  showChannelsHint,
+}: {
+  emailAccountId: string;
+  rules: RulesResponse;
+  digestStatus: GetDigestStatusResponse;
+  mutateRules: KeyedMutator<RulesResponse>;
+  mutateDigestStatus: KeyedMutator<GetDigestStatusResponse>;
+  onSuccess?: () => void;
+  showChannelsHint: boolean;
+}) {
+  const { t, i18n } = useLingui();
+  const previousServerSelection = useRef(getSelectedDigestItemIds(rules));
+  const [selectedDigestItems, setSelectedDigestItems] = useState<Set<string>>(
+    () => getSelectedDigestItemIds(rules),
+  );
+  const {
+    schedule: initialSchedule,
+    dayOfWeek: initialDayOfWeek,
+    time: initialTime,
+  } = getInitialScheduleProps(digestStatus.schedule);
 
   const {
     handleSubmit,
     formState: { isSubmitting },
     watch,
     setValue,
-    reset,
   } = useForm<DigestSettingsFormValues>({
     resolver: zodResolver(digestSettingsSchema),
     defaultValues: {
-      selectedItems: new Set(),
-      schedule: "daily",
-      dayOfWeek: "1",
-      time: "09:00",
+      selectedItems: selectedDigestItems,
+      schedule: initialSchedule,
+      dayOfWeek: initialDayOfWeek,
+      time: initialTime,
     },
   });
 
   const watchedValues = watch();
+  const selectedFrequency = frequencies.find(
+    (f) => f.value === watchedValues.schedule,
+  );
+  const selectedDayOfWeek = daysOfWeek.find(
+    (d) => d.value === watchedValues.dayOfWeek,
+  );
 
-  const { execute: executeItems } = useAction(
+  useEffect(() => {
+    const previousSelection = previousServerSelection.current;
+    const nextServerSelection = getSelectedDigestItemIds(rules);
+    const availableRuleIds = new Set(rules.map((rule) => rule.id));
+
+    setSelectedDigestItems((currentSelection) =>
+      reconcileDigestSelection({
+        currentSelection,
+        previousServerSelection: previousSelection,
+        nextServerSelection,
+        availableRuleIds,
+      }),
+    );
+    previousServerSelection.current = nextServerSelection;
+  }, [rules]);
+
+  const { executeAsync: executeItems } = useAction(
     updateDigestItemsAction.bind(null, emailAccountId),
     {
-      onSuccess: () => {
-        mutateRules();
-        mutateDigestSettings();
-      },
       onError: (error) => {
         toastError({
-          title: "Error updating digest items",
-          description: error.error.serverError || "An error occurred",
+          title: t`Error updating digest items`,
+          description: getActionErrorMessage(error.error),
         });
       },
     },
   );
 
-  const { execute: executeSchedule } = useAction(
+  const { executeAsync: executeSchedule } = useAction(
     updateDigestScheduleAction.bind(null, emailAccountId),
     {
-      onSuccess: () => {
-        mutateSchedule();
-      },
       onError: (error) => {
         toastError({
-          title: "Error updating digest schedule",
-          description: error.error.serverError || "An error occurred",
+          title: t`Error updating digest schedule`,
+          description: getActionErrorMessage(error.error),
         });
       },
     },
   );
-
-  // Initialize selected items and form data from API responses
-  useEffect(() => {
-    if (rules && digestSettings && scheduleData) {
-      const selectedItems = new Set<string>();
-
-      // Add rules that have digest actions
-      rules.forEach((rule) => {
-        if (rule.actions.some((action) => action.type === ActionType.DIGEST)) {
-          selectedItems.add(rule.id);
-        }
-      });
-
-      // Add cold email if enabled
-      if (digestSettings.coldEmail) {
-        selectedItems.add("cold-emails");
-      }
-
-      setSelectedDigestItems(selectedItems);
-
-      // Initialize schedule form data
-      const initialScheduleProps = getInitialScheduleProps(scheduleData);
-      reset({
-        selectedItems,
-        ...initialScheduleProps,
-      });
-    }
-  }, [rules, digestSettings, scheduleData, reset]);
 
   // Update form when selectedDigestItems changes
   useEffect(() => {
@@ -176,15 +221,13 @@ export function DigestSettingsForm() {
       const ruleDigestPreferences: Record<string, boolean> = {};
 
       // Set all rules to false first
-      rules?.forEach((rule) => {
+      rules.forEach((rule) => {
         ruleDigestPreferences[rule.id] = false;
       });
 
       // Then set selected rules to true
       data.selectedItems.forEach((itemId) => {
-        if (itemId !== "cold-emails") {
-          ruleDigestPreferences[itemId] = true;
-        }
+        ruleDigestPreferences[itemId] = true;
       });
 
       // Handle schedule update
@@ -217,127 +260,291 @@ export function DigestSettingsForm() {
 
       // Execute both updates
       try {
-        await Promise.all([
+        const [itemsResult, scheduleResult] = await Promise.all([
           executeItems({ ruleDigestPreferences }),
           executeSchedule(scheduleUpdateData),
         ]);
-        toastSuccess({
-          description: "Your digest settings have been updated!",
-        });
+
+        const itemsFailed = hasActionError(itemsResult);
+        const scheduleFailed = hasActionError(scheduleResult);
+
+        await Promise.all([
+          itemsFailed ? undefined : mutateRules(),
+          scheduleFailed ? undefined : mutateDigestStatus(),
+        ]);
+
+        if (itemsFailed || scheduleFailed) {
+          return;
+        }
+
+        const estimatedDeliveryAt = getEstimatedDigestDeliveryAt(
+          scheduleResult?.data?.nextOccurrenceAt
+            ? new Date(scheduleResult.data.nextOccurrenceAt)
+            : null,
+        );
+
+        if (estimatedDeliveryAt) {
+          const deliveryTime = formatDigestDeliveryTime(
+            estimatedDeliveryAt,
+            digestStatus.delivery.timezone,
+            i18n.locale,
+          );
+          toastSuccess({
+            description: t`Saved. Next digest expected around ${deliveryTime}.`,
+          });
+        } else {
+          toastSuccess({ description: t`Digest settings saved.` });
+        }
+        onSuccess?.();
       } catch {
         toastError({
-          title: "Error updating digest settings",
-          description: "An error occurred while saving your settings",
+          title: t`Error updating digest settings`,
+          description: t`An error occurred while saving your settings`,
         });
       }
     },
-    [rules, executeItems, executeSchedule],
+    [
+      rules,
+      executeItems,
+      executeSchedule,
+      mutateRules,
+      mutateDigestStatus,
+      digestStatus.delivery.timezone,
+      onSuccess,
+      t,
+      i18n.locale,
+    ],
   );
 
   // Create options for MultiSelectFilter
   const digestOptions = [
-    ...(rules?.map((rule) => ({
+    ...rules.map((rule) => ({
       label: rule.name,
       value: rule.id,
-    })) || []),
-    {
-      label: "Cold Emails",
-      value: "cold-emails",
-    },
+    })),
   ];
 
   return (
     <div className="grid lg:grid-cols-2 gap-8 h-full">
       <div className="space-y-6">
-        <LoadingContent
-          loading={isLoading}
-          error={error}
-          loadingComponent={<Skeleton className="min-h-[200px] w-full" />}
-        >
-          <form onSubmit={handleSubmit(onSubmit)} className="space-y-6">
-            <div>
-              <Label>What to include in the digest email</Label>
-              <div className="mt-3">
-                <MultiSelectFilter
-                  title="Digest Items"
-                  options={digestOptions}
-                  selectedValues={selectedDigestItems}
-                  setSelectedValues={setSelectedDigestItems}
-                  maxDisplayedValues={3}
-                />
-              </div>
+        <form onSubmit={handleSubmit(onSubmit)} className="space-y-6">
+          <div>
+            <Label>
+              <Trans>What to include in the digest email</Trans>
+            </Label>
+            <MutedText className="mt-1">
+              <Trans>Selected rules are combined into one digest email.</Trans>
+            </MutedText>
+            <div className="mt-3">
+              <MultiSelectFilter
+                title={t`Digest Items`}
+                options={digestOptions}
+                selectedValues={selectedDigestItems}
+                setSelectedValues={setSelectedDigestItems}
+                maxDisplayedValues={3}
+              />
             </div>
+          </div>
 
-            <div>
-              <Label>Send the digest email</Label>
+          <div>
+            <Label>
+              <Trans>Send the digest email</Trans>
+            </Label>
 
-              <div className="grid lg:grid-cols-3 gap-3 mt-3">
+            <div className="grid grid-cols-2 lg:grid-cols-3 gap-3 mt-3">
+              <FormItem>
+                <Label htmlFor="frequency-select">
+                  <Trans>Every</Trans>
+                </Label>
+                <Select
+                  value={watchedValues.schedule}
+                  onValueChange={(val) => setValue("schedule", val)}
+                >
+                  <SelectTrigger id="frequency-select">
+                    {watchedValues.schedule
+                      ? selectedFrequency && i18n._(selectedFrequency.label)
+                      : t`Select...`}
+                  </SelectTrigger>
+                  <SelectContent>
+                    {frequencies.map((f) => (
+                      <SelectItem key={f.value} value={f.value}>
+                        {i18n._(f.label)}
+                      </SelectItem>
+                    ))}
+                  </SelectContent>
+                </Select>
+              </FormItem>
+
+              {watchedValues.schedule !== "daily" && (
                 <FormItem>
-                  <Label htmlFor="frequency-select">Every</Label>
+                  <Label htmlFor="dayofweek-select">
+                    <Trans>on</Trans>
+                  </Label>
                   <Select
-                    value={watchedValues.schedule}
-                    onValueChange={(val) => setValue("schedule", val)}
+                    value={watchedValues.dayOfWeek}
+                    onValueChange={(val) => setValue("dayOfWeek", val)}
                   >
-                    <SelectTrigger id="frequency-select">
-                      {watchedValues.schedule
-                        ? frequencies.find(
-                            (f) => f.value === watchedValues.schedule,
-                          )?.label
-                        : "Select..."}
+                    <SelectTrigger id="dayofweek-select">
+                      {watchedValues.dayOfWeek
+                        ? selectedDayOfWeek && i18n._(selectedDayOfWeek.label)
+                        : t`Select...`}
                     </SelectTrigger>
                     <SelectContent>
-                      {frequencies.map((f) => (
-                        <SelectItem key={f.value} value={f.value}>
-                          {f.label}
+                      {daysOfWeek.map((d) => (
+                        <SelectItem key={d.value} value={d.value}>
+                          {i18n._(d.label)}
                         </SelectItem>
                       ))}
                     </SelectContent>
                   </Select>
                 </FormItem>
+              )}
 
-                {watchedValues.schedule !== "daily" && (
-                  <FormItem>
-                    <Label htmlFor="dayofweek-select">on</Label>
-                    <Select
-                      value={watchedValues.dayOfWeek}
-                      onValueChange={(val) => setValue("dayOfWeek", val)}
-                    >
-                      <SelectTrigger id="dayofweek-select">
-                        {watchedValues.dayOfWeek
-                          ? daysOfWeek.find(
-                              (d) => d.value === watchedValues.dayOfWeek,
-                            )?.label
-                          : "Select..."}
-                      </SelectTrigger>
-                      <SelectContent>
-                        {daysOfWeek.map((d) => (
-                          <SelectItem key={d.value} value={d.value}>
-                            {d.label}
-                          </SelectItem>
-                        ))}
-                      </SelectContent>
-                    </Select>
-                  </FormItem>
-                )}
-
-                <TimePicker
-                  id="time-picker"
-                  label="at"
-                  value={watchedValues.time}
-                  onChange={(value) => setValue("time", value)}
-                />
-              </div>
+              <TimePicker
+                id="time-picker"
+                label={t`at`}
+                value={watchedValues.time}
+                onChange={(value) => setValue("time", value)}
+              />
             </div>
+            <MutedText className="mt-2">
+              <Trans>Usually sent within 5 minutes.</Trans>
+              {digestStatus.delivery.estimatedNextDeliveryAt && (
+                <>
+                  {" "}
+                  <Trans>
+                    Next delivery around{" "}
+                    {formatDigestDeliveryTime(
+                      new Date(digestStatus.delivery.estimatedNextDeliveryAt),
+                      digestStatus.delivery.timezone,
+                      i18n.locale,
+                    )}
+                    .
+                  </Trans>
+                </>
+              )}
+            </MutedText>
+          </div>
 
-            <Button type="submit" loading={isSubmitting} className="mt-4">
-              Save
-            </Button>
-          </form>
-        </LoadingContent>
+          <Button type="submit" loading={isSubmitting} className="mt-4">
+            <Trans>Save</Trans>
+          </Button>
+        </form>
+
+        <DigestDeliveryChannels
+          emailAccountId={emailAccountId}
+          digestStatus={digestStatus}
+          mutateDigestStatus={mutateDigestStatus}
+          showChannelsHint={showChannelsHint}
+        />
       </div>
 
       <EmailPreview selectedDigestItems={selectedDigestItems} />
     </div>
+  );
+}
+
+function DigestDeliveryChannels({
+  emailAccountId,
+  digestStatus,
+  mutateDigestStatus,
+  showChannelsHint,
+}: {
+  emailAccountId: string;
+  digestStatus: GetDigestStatusResponse | undefined;
+  mutateDigestStatus: () => Promise<GetDigestStatusResponse | undefined>;
+  showChannelsHint: boolean;
+}) {
+  const { t } = useLingui();
+  const { data: account, isLoading, mutate } = useEmailAccountFull();
+
+  const { execute } = useAction(
+    updateDigestEmailDeliveryAction.bind(null, emailAccountId),
+    {
+      onSuccess: () => {
+        toastSuccess({ description: t`Settings saved` });
+        mutate();
+        mutateDigestStatus();
+      },
+      onError: (error) => {
+        toastError({
+          description:
+            getActionErrorMessage(error.error) ?? t`Failed to update`,
+        });
+      },
+    },
+  );
+
+  return (
+    <div className="space-y-2 pt-2">
+      <div className="flex items-center justify-between gap-3">
+        <Label>
+          <Trans>Send digest to email</Trans>
+        </Label>
+        <Toggle
+          name="digestSendEmail"
+          enabled={account?.digestSendEmail ?? true}
+          disabled={isLoading}
+          onChange={(sendEmail) => execute({ sendEmail })}
+        />
+      </div>
+      <DigestDeliveryActivity digestStatus={digestStatus} />
+      {showChannelsHint && (
+        <MutedText>
+          <Trans>
+            Chat delivery:{" "}
+            <Link
+              href={prefixPath(emailAccountId, "/channels")}
+              className="text-foreground underline"
+            >
+              Configure in Channels
+            </Link>
+            .
+          </Trans>
+        </MutedText>
+      )}
+    </div>
+  );
+}
+
+function DigestDeliveryActivity({
+  digestStatus,
+}: {
+  digestStatus: GetDigestStatusResponse | undefined;
+}) {
+  const { t, i18n } = useLingui();
+  const { delivery } = digestStatus ?? {};
+
+  if (!delivery) return null;
+
+  const queuedLabel =
+    delivery.queuedItemCount > 0
+      ? t`${plural(delivery.queuedItemCount, {
+          one: "# email queued",
+          other: "# emails queued",
+        })}`
+      : null;
+
+  const lastDeliveryLabel = delivery.lastDelivery
+    ? delivery.lastDelivery.status === "SENT"
+      ? t`Last sent ${formatDigestDeliveryTime(
+          new Date(delivery.lastDelivery.occurredAt),
+          delivery.timezone,
+          i18n.locale,
+        )}`
+      : t`Last delivery failed ${formatDigestDeliveryTime(
+          new Date(delivery.lastDelivery.occurredAt),
+          delivery.timezone,
+          i18n.locale,
+        )}`
+    : null;
+
+  if (!queuedLabel && !lastDeliveryLabel) return null;
+
+  return (
+    <MutedText>
+      {[queuedLabel, lastDeliveryLabel].filter(Boolean).join(" · ")}
+    </MutedText>
   );
 }
 
@@ -346,12 +553,12 @@ function EmailPreview({
 }: {
   selectedDigestItems: Set<string>;
 }) {
+  const { t } = useLingui();
   const { data: rules } = useRules();
 
-  const selectedDigestNames = Array.from(selectedDigestItems).map((itemId) => {
-    if (itemId === "cold-emails") return "Cold Emails";
-    return rules?.find((rule) => rule.id === itemId)?.name || itemId;
-  });
+  const selectedDigestNames = Array.from(selectedDigestItems).map(
+    (itemId) => rules?.find((rule) => rule.id === itemId)?.name || itemId,
+  );
 
   const { data: htmlContent } = useSWR<string>(
     selectedDigestNames.length > 0
@@ -367,18 +574,22 @@ function EmailPreview({
 
   return (
     <div>
-      <Label>Preview</Label>
+      <Label>
+        <Trans>Preview</Trans>
+      </Label>
       <div className="mt-3 border rounded-lg overflow-hidden bg-slate-50">
         {selectedDigestNames.length > 0 && htmlContent ? (
           <iframe
-            title="Digest preview"
+            title={t`Digest preview`}
             sandbox=""
             className="w-full min-h-[700px] max-h-[700px] bg-white"
             srcDoc={htmlContent}
           />
         ) : (
           <div className="text-center text-slate-500 py-8">
-            <p>Select digest items to see a preview</p>
+            <p>
+              <Trans>Select digest items to see a preview</Trans>
+            </p>
           </div>
         )}
       </div>
@@ -430,4 +641,43 @@ function getInitialScheduleProps(
     dayOfWeek: initialDayOfWeek,
     time: initialTime,
   };
+}
+
+function getSelectedDigestItemIds(rules: RulesResponse) {
+  return new Set(
+    rules
+      .filter((rule) =>
+        rule.actions.some((action) => action.type === ActionType.DIGEST),
+      )
+      .map((rule) => rule.id),
+  );
+}
+
+function formatDigestDeliveryTime(
+  date: Date,
+  timezone: string | null | undefined,
+  locale: string,
+) {
+  return new Intl.DateTimeFormat(locale, {
+    dateStyle: "medium",
+    timeStyle: "short",
+    timeZone: timezone || undefined,
+  }).format(date);
+}
+
+function hasActionError(
+  result:
+    | {
+        serverError?: unknown;
+        validationErrors?: unknown;
+        bindArgsValidationErrors?: unknown;
+      }
+    | null
+    | undefined,
+) {
+  return Boolean(
+    result?.serverError ||
+      result?.validationErrors ||
+      result?.bindArgsValidationErrors,
+  );
 }
